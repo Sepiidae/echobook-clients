@@ -55,7 +55,7 @@ Never put secrets, tokens, personal data or anyone's library contents in issues,
   at 200% scale, and give every icon-only control an accessible label (AccessKit is enabled).
 - **No paid or copyleft UI toolkits.** The maintainer chose egui over Slint for its licence (ADR 0006
   in the echobook repository).
-- Tokens go in the OS keychain (`keyring`), never in plain files.
+- Tokens go in the OS keychain through `echobook_core::store` (keyring-rs). Its only fallback is the encrypted file there. Never plain files, logs or `Debug` output (wrap them in `Secret`).
 - Only use dependencies under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib). `cargo deny check`
   enforces this.
 

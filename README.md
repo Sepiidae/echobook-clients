@@ -5,7 +5,7 @@ Material Design 3 UI drawn with [egui](https://github.com/emilk/egui) (MIT/Apach
 
 | Path | What |
 |---|---|
-| `crates/echobook-core` | Shared core: API types, server compatibility, feature gates (entitlements). Later: API client, offline cache, progress sync |
+| `crates/echobook-core` | Shared core: API client, sign-in and token storage, server compatibility, feature gates (entitlements). Later: offline cache, progress sync |
 | `crates/echobook-ui` | The egui UI and Material 3 theme shared by desktop and mobile |
 | `apps/desktop` | Windows, macOS and Linux app |
 | `apps/mobile` | Android and iOS app |
@@ -15,8 +15,38 @@ The apps are **read-only**: browse, read, listen, and download books or whole se
 use. They sync reading and listening progress to the server. Uploads and metadata editing happen in
 [echobook-web](https://github.com/Sepiidae/echobook-web).
 
-> **Status:** scaffolding (milestone M0). The plan is in
+> **Status:** milestone M1: connect to an EchoBook server, sign in (with two-factor codes), list
+> your libraries, see and sign out your devices. The plan is in
 > [echobook/docs/ARCHITECTURE.md](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md).
+
+## Sign-in and tokens
+
+The apps sign in with username, password and (if it's on) a code from an authenticator app or a
+recovery code. The server returns a 15-minute access token, kept only in memory, and a refresh
+token that **works once**: each refresh returns a new one. `echobook-core` serialises refreshes
+(concurrent requests share one) and saves the new refresh token before using the new access token.
+
+Refresh tokens are kept in the system's secure store through
+[keyring-rs](https://github.com/open-source-cooperative/keyring-rs) (MIT OR Apache-2.0):
+
+| Platform | Where |
+|---|---|
+| macOS | Keychain |
+| Windows | Credential Manager |
+| Linux | Secret Service (GNOME Keyring, KWallet) |
+| Android | SharedPreferences encrypted with a key in the Android Keystore |
+| No usable store (a Linux desktop without a keyring; iOS for now) | `secrets.json` in the app's data folder, encrypted with ChaCha20-Poly1305. The key is in `secrets.key` beside it, readable only by you, so this guards a copied file or a backup, not someone who can read your data folder |
+
+The list of servers and accounts (no secrets) is `accounts.json` in the data folder:
+`~/Library/Application Support/EchoBook` (macOS), `%APPDATA%\EchoBook` (Windows),
+`~/.local/share/echobook` (Linux) or the app's private storage (Android). Tokens are never logged.
+
+Tests run against a mock server. To try a real one (an account without two-factor sign-in):
+
+```sh
+ECHOBOOK_TEST_URL=https://echobook.example.com ECHOBOOK_TEST_USER=… ECHOBOOK_TEST_PASSWORD=… \
+  cargo test -p echobook-core --test echobook_api -- --ignored
+```
 
 ## Build
 

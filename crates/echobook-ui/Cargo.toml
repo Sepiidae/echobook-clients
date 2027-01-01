@@ -9,3 +9,7 @@ repository.workspace = true
 [dependencies]
 echobook-core.workspace = true
 egui.workspace = true
+
+[dev-dependencies]
+mockito = { version = "1", default-features = false }
+serde_json.workspace = true

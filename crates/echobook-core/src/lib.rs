@@ -4,10 +4,21 @@
 //! The only things they write to the server are reading/listening progress, bookmarks and device
 //! registration. Uploads and metadata edits belong to the web client.
 
+pub mod accounts;
+pub mod api;
 pub mod date;
+pub mod echobook;
+pub mod error;
 pub mod features;
 pub mod license;
 pub mod meta;
+pub mod secret;
+pub mod source;
+pub mod store;
+pub mod task;
+
+pub use error::{Error, Result};
+pub use secret::Secret;
 
 /// The `/api/v1` major version this build speaks.
 pub const SUPPORTED_API: u32 = 1;

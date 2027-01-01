@@ -1,0 +1,295 @@
+//! The HTTP layer shared by every request to one server: TLS, timeouts, error bodies and
+//! `429 Retry-After`.
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::{Method, StatusCode, Url};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::models::ErrorBody;
+use crate::error::{Error, Result};
+use crate::secret::Secret;
+
+/// When a 429 has no usable `Retry-After`, wait this long.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Never stop talking to a server for longer than this, whatever it asks.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// Turn what the user typed into a server's base URL: `https://` is assumed when no scheme is
+/// given, and a trailing `/api/v1` or `/` is dropped. The result always ends in `/`, so API paths
+/// join onto it even when the server lives under a sub-path.
+pub fn normalize_server_url(input: &str) -> Result<Url> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidUrl("enter the server's address".into()));
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let mut url = Url::parse(&with_scheme).map_err(|e| Error::InvalidUrl(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(Error::InvalidUrl(format!("{trimmed} isn't a web address")));
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    let mut path = url.path().trim_end_matches('/').to_string();
+    for suffix in ["/api/v1", "/api"] {
+        if let Some(p) = path.strip_suffix(suffix) {
+            path = p.to_string();
+        }
+    }
+    url.set_path(&format!("{path}/"));
+    Ok(url)
+}
+
+/// HTTP for one server.
+#[derive(Debug)]
+pub struct Http {
+    client: Client,
+    base: Url,
+    /// Set by a 429: nothing is sent before this instant.
+    blocked_until: Mutex<Option<Instant>>,
+}
+
+impl Http {
+    pub fn new(base: Url, user_agent: &str) -> Result<Self> {
+        let client = Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .use_preconfigured_tls(tls_config().as_ref().clone())
+            .build()
+            .map_err(|e| Error::Network(error_chain(&e)))?;
+        Ok(Self {
+            client,
+            base,
+            blocked_until: Mutex::new(None),
+        })
+    }
+
+    pub fn base(&self) -> &Url {
+        &self.base
+    }
+
+    /// `path` is relative to the base URL, such as `api/v1/meta`.
+    pub fn get<T: DeserializeOwned>(&self, path: &str, bearer: Option<&Secret>) -> Result<T> {
+        self.execute(Method::GET, path, bearer, None::<&()>)
+    }
+
+    pub fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: Option<&Secret>,
+        body: &B,
+    ) -> Result<T> {
+        self.execute(Method::POST, path, bearer, Some(body))
+    }
+
+    pub fn delete(&self, path: &str, bearer: Option<&Secret>) -> Result<()> {
+        self.execute(Method::DELETE, path, bearer, None::<&()>)
+    }
+
+    fn execute<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: Option<&Secret>,
+        body: Option<&B>,
+    ) -> Result<T> {
+        self.check_rate_limit()?;
+        let url = self
+            .base
+            .join(path.trim_start_matches('/'))
+            .map_err(|e| Error::InvalidUrl(e.to_string()))?;
+        let mut req: RequestBuilder = self.client.request(method, url);
+        if let Some(token) = bearer {
+            req = req.bearer_auth(token.expose());
+        }
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        let resp = req.send().map_err(|e| Error::Network(error_chain(&e)))?;
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(parse_retry_after);
+        let text = resp.text().map_err(|e| Error::Network(error_chain(&e)))?;
+
+        if status.is_success() {
+            let text = if text.trim().is_empty() {
+                "null"
+            } else {
+                &text
+            };
+            return serde_json::from_str(text).map_err(|e| Error::Decode(e.to_string()));
+        }
+        let detail = serde_json::from_str::<ErrorBody>(&text)
+            .ok()
+            .and_then(|b| b.message());
+        Err(match status {
+            StatusCode::TOO_MANY_REQUESTS => {
+                let wait = retry_after
+                    .flatten()
+                    .unwrap_or(DEFAULT_RETRY_AFTER)
+                    .min(MAX_RETRY_AFTER);
+                *self.blocked_until.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(Instant::now() + wait);
+                Error::RateLimited {
+                    retry_after: wait,
+                    detail,
+                }
+            }
+            StatusCode::UNAUTHORIZED => {
+                Error::Unauthorized(detail.unwrap_or_else(|| "Please sign in.".into()))
+            }
+            _ => Error::Api {
+                status: status.as_u16(),
+                detail: detail.unwrap_or_else(|| default_detail(status)),
+            },
+        })
+    }
+
+    fn check_rate_limit(&self) -> Result<()> {
+        let mut blocked = self.blocked_until.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(until) = *blocked {
+            let now = Instant::now();
+            if now < until {
+                return Err(Error::RateLimited {
+                    retry_after: until - now,
+                    detail: None,
+                });
+            }
+            *blocked = None;
+        }
+        Ok(())
+    }
+}
+
+fn default_detail(status: StatusCode) -> String {
+    match status.as_u16() {
+        403 => "You don't have permission to do that.".into(),
+        404 => "Not found. Is this an EchoBook server?".into(),
+        500..=599 => format!("The server had a problem ({status}). Try again later."),
+        _ => format!("The server answered {status}."),
+    }
+}
+
+/// `Retry-After` is either seconds or an HTTP date.
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let when = httpdate::parse_http_date(value).ok()?;
+    Some(
+        when.duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO),
+    )
+}
+
+/// An error and its causes on one line ("error sending request: connection refused").
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        let part = s.to_string();
+        if !msg.contains(&part) {
+            msg.push_str(": ");
+            msg.push_str(&part);
+        }
+        source = s.source();
+    }
+    msg
+}
+
+/// rustls with the ring provider and the system's root certificates. Loading the roots is slow
+/// on some systems, so it happens once.
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add_parsable_certificates(system_roots());
+            // ring rather than rustls' default aws-lc-rs: aws-lc-sys's licence expression
+            // includes MIT-0, which deny.toml doesn't list, and its C build is heavier to
+            // cross-compile for Android.
+            // rustls deprecates ring's provider only for lacking post-quantum key exchange.
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(config)
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "android"))]
+fn system_roots() -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    rustls_native_certs::load_native_certs().certs
+}
+
+/// Android keeps its trusted roots as one PEM file per certificate. Since Android 14 they are
+/// updatable and live in the Conscrypt APEX; older versions use /system.
+#[cfg(target_os = "android")]
+fn system_roots() -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    for dir in [
+        "/apex/com.android.conscrypt/cacerts",
+        "/system/etc/security/cacerts",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let certs: Vec<_> = entries
+            .flatten()
+            .filter_map(|e| CertificateDer::from_pem_file(e.path()).ok())
+            .collect();
+        if !certs.is_empty() {
+            return certs;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_urls() {
+        let n = |s: &str| normalize_server_url(s).map(|u| u.to_string());
+        assert_eq!(
+            n("echobook.example.com").unwrap(),
+            "https://echobook.example.com/"
+        );
+        assert_eq!(n(" https://x.test/api/v1/ ").unwrap(), "https://x.test/");
+        assert_eq!(
+            n("http://nas.local:8000/echobook").unwrap(),
+            "http://nas.local:8000/echobook/"
+        );
+        assert!(n("").is_err());
+        assert!(n("ftp://x.test").is_err());
+    }
+
+    #[test]
+    fn retry_after_forms() {
+        assert_eq!(parse_retry_after("120"), Some(Duration::from_secs(120)));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("soon"), None);
+    }
+}

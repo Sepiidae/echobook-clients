@@ -4,9 +4,15 @@
 //! the egui context, and [`EchoBookUi::show`] with the root `Ui` every frame. All behaviour that isn't drawing lives
 //! in `echobook-core`.
 
+pub mod account;
 pub mod theme;
 
+pub use account::Services;
+
+use account::{Connected, Flow, FlowEvent};
+use echobook_core::accounts::SavedAccount;
 use echobook_core::features::{Entitlements, Feature, Locked, SPONSOR_URL};
+use echobook_core::task::Task;
 use egui::{Align, Button, Color32, Layout, RichText, Ui};
 
 /// Below this width the navigation moves from a side rail to a bottom bar (Material's compact
@@ -55,14 +61,29 @@ pub enum Platform {
     Mobile,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Main,
+    Sessions,
+}
+
 pub struct EchoBookUi {
     pub section: Section,
-    pub server_url: String,
     pub entitlements: Entitlements,
     /// Why a licence key didn't unlock anything, if it didn't.
     pub license_problem: Option<String>,
     pub platform: Platform,
     notice: Option<String>,
+    services: Services,
+    /// The active account, once one is saved or signed in.
+    connected: Option<Connected>,
+    /// Adding a server or signing in; shown in the Library section while it lasts.
+    flow: Option<Flow>,
+    settings_page: SettingsPage,
+    /// A sign-out still telling the server.
+    signing_out: Option<Task<echobook_core::Result<()>>>,
+    /// Whether the saved active account has been opened.
+    started: bool,
 }
 
 impl EchoBookUi {
@@ -70,15 +91,143 @@ impl EchoBookUi {
         platform: Platform,
         entitlements: Entitlements,
         license_problem: Option<String>,
+        services: Services,
     ) -> Self {
         Self {
             section: Section::Library,
-            server_url: String::new(),
             entitlements,
             license_problem,
             platform,
             notice: None,
+            services,
+            connected: None,
+            flow: None,
+            settings_page: SettingsPage::Main,
+            signing_out: None,
+            started: false,
         }
+    }
+
+    /// Open the saved active account, if there is one; otherwise ask for a server.
+    fn start(&mut self, ctx: &egui::Context) {
+        self.started = true;
+        self.connected = None;
+        let Some(saved) = self.services.accounts.active().cloned() else {
+            self.flow = Some(Flow::add_server(false));
+            return;
+        };
+        match saved.open(self.services.client.clone(), self.services.store.clone()) {
+            Ok(source) => {
+                let mut c = Connected::new(source, saved, None);
+                c.load(ctx);
+                self.connected = Some(c);
+                self.flow = None;
+            }
+            Err(e) => {
+                self.notice = Some(format!("Couldn't open {}: {e}", saved.label()));
+                self.flow = Some(Flow::add_server(false));
+            }
+        }
+    }
+
+    /// Pick up background results before drawing.
+    fn poll(&mut self, ctx: &egui::Context) {
+        if !self.started {
+            self.start(ctx);
+        }
+        if let Some(task) = &mut self.signing_out
+            && let Some(result) = task.poll()
+        {
+            self.signing_out = None;
+            self.notice = Some(match result {
+                Ok(()) => "Signed out.".into(),
+                Err(e) => {
+                    format!("Signed out on this device, but the server couldn't be told: {e}")
+                }
+            });
+        }
+        let Some(c) = &mut self.connected else {
+            return;
+        };
+        let ended = c.poll(ctx);
+        if let Some(warning) = c.source.take_warning() {
+            self.notice = Some(warning);
+        }
+        // Keep the account switcher's name current.
+        if let Some(info) = c.account.ready()
+            && info.name() != c.saved.display_name
+        {
+            c.saved.display_name = info.name().to_string();
+            let _ = self.services.accounts.upsert(c.saved.clone());
+        }
+        if ended && self.flow.is_none() {
+            self.flow = Some(Flow::sign_in_again(
+                c.source.clone(),
+                &c.saved.username,
+                "Your session has ended. Please sign in again.",
+            ));
+            self.section = Section::Library;
+            self.settings_page = SettingsPage::Main;
+        }
+    }
+
+    fn flow_event(&mut self, event: FlowEvent, ctx: &egui::Context) {
+        match event {
+            FlowEvent::Cancel => self.flow = None,
+            FlowEvent::SignedIn {
+                source,
+                username,
+                status,
+            } => {
+                let saved = SavedAccount {
+                    kind: source.kind(),
+                    server: source.server_url(),
+                    username,
+                    display_name: String::new(),
+                    store_key: source.store_key().unwrap_or_default(),
+                };
+                if let Err(e) = self.services.accounts.upsert(saved.clone()) {
+                    self.notice = Some(format!("Couldn't save the list of accounts: {e}"));
+                }
+                let mut c = Connected::new(source, saved, status);
+                c.load(ctx);
+                self.connected = Some(c);
+                self.flow = None;
+                self.notice = None;
+            }
+        }
+    }
+
+    fn sign_out(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.connected.take() else {
+            return;
+        };
+        let source = c.source.clone();
+        let ctx2 = ctx.clone();
+        self.signing_out = Some(Task::spawn(
+            move || ctx2.request_repaint(),
+            move || source.sign_out(),
+        ));
+        if let Some(i) = self
+            .services
+            .accounts
+            .list()
+            .iter()
+            .position(|a| a.store_key == c.saved.store_key)
+        {
+            let _ = self.services.accounts.remove(i);
+        }
+        self.settings_page = SettingsPage::Main;
+        self.section = Section::Library;
+        self.start(ctx);
+    }
+
+    fn switch_account(&mut self, index: usize, ctx: &egui::Context) {
+        if let Err(e) = self.services.accounts.set_active(index) {
+            self.notice = Some(e.to_string());
+        }
+        self.section = Section::Library;
+        self.start(ctx);
     }
 
     /// Call once: installs the Material theme.
@@ -88,6 +237,7 @@ impl EchoBookUi {
 
     /// Draw one frame.
     pub fn show(&mut self, ui: &mut Ui) {
+        self.poll(ui.ctx());
         let compact = ui.available_width() < COMPACT_WIDTH;
         let s = theme::scheme(ui.visuals().dark_mode);
 
@@ -185,28 +335,122 @@ impl EchoBookUi {
         ui.label(RichText::new(section.label()).size(12.0).strong());
         if response.clicked() {
             self.section = section;
+            self.settings_page = SettingsPage::Main;
             self.notice = None;
         }
     }
 
     fn library(&mut self, ui: &mut Ui) {
-        ui.heading("Welcome to EchoBook");
-        ui.label("Read and listen to your ebooks and audiobooks, with your place kept in sync across devices.");
-        ui.add_space(8.0);
+        if self.flow.is_none() && self.connected.is_none() {
+            self.flow = Some(Flow::add_server(false));
+        }
+        if let Some(flow) = &mut self.flow {
+            if self.connected.is_none() {
+                ui.label(RichText::new("Welcome to EchoBook").size(20.0).strong());
+                ui.label("Read and listen to your ebooks and audiobooks, with your place kept in sync across devices.");
+                ui.add_space(8.0);
+            }
+            if let Some(event) = flow.show(ui, &self.services) {
+                let ctx = ui.ctx().clone();
+                self.flow_event(event, &ctx);
+            }
+            return;
+        }
+        if let Some(c) = &mut self.connected {
+            c.home(ui);
+        }
+    }
+
+    fn account_card(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let mut action = None;
         card(ui, |ui| {
-            ui.label(RichText::new("Connect to your server").strong());
-            ui.add(
-                egui::TextEdit::singleline(&mut self.server_url)
-                    .hint_text("https://echobook.example.com")
-                    .desired_width(f32::INFINITY),
-            );
-            if filled_button(ui, "Sign in").clicked() {
-                self.notice = Some(
-                    "Signing in arrives with the desktop milestone (M6). This build shows the app's look and navigation."
-                        .into(),
-                );
+            ui.label(RichText::new("Account").strong());
+            match &self.connected {
+                Some(c) => {
+                    let name = c
+                        .account
+                        .ready()
+                        .map(|a| match &a.email {
+                            Some(email) => format!("{} ({email})", a.name()),
+                            None => a.name().to_string(),
+                        })
+                        .unwrap_or_else(|| c.saved.username.clone());
+                    ui.label(format!("Signed in as {name}"));
+                    ui.label(RichText::new(&c.saved.server).weak());
+                    if let Some(status) = c.status.ready() {
+                        ui.label(
+                            RichText::new(format!("EchoBook server {}", status.server_version))
+                                .weak(),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Your sign-in is kept in {}.",
+                            self.services.store.describe()
+                        ))
+                        .weak(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Signed-in devices").clicked() {
+                            action = Some(AccountAction::Sessions);
+                        }
+                        if ui.button("Sign out").clicked() {
+                            action = Some(AccountAction::SignOut);
+                        }
+                    });
+                }
+                None => {
+                    ui.label("Not signed in.");
+                }
+            }
+            let active = self.services.accounts.active_index();
+            let others: Vec<(usize, String)> = self
+                .services
+                .accounts
+                .list()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != active)
+                .map(|(i, a)| (i, a.label()))
+                .collect();
+            if !others.is_empty() {
+                ui.label(RichText::new("Other accounts").strong());
+                for (i, label) in others {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&label);
+                        let b = ui
+                            .button("Switch")
+                            .on_hover_text(format!("Switch to {label}"));
+                        let text = format!("Switch to {label}");
+                        b.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &text)
+                        });
+                        if b.clicked() {
+                            action = Some(AccountAction::Switch(i));
+                        }
+                    });
+                }
+            }
+            if ui.button("Add a server").clicked() {
+                action = Some(AccountAction::AddServer);
             }
         });
+        match action {
+            Some(AccountAction::Sessions) => {
+                if let Some(c) = &mut self.connected {
+                    c.load_sessions(&ctx);
+                }
+                self.settings_page = SettingsPage::Sessions;
+            }
+            Some(AccountAction::SignOut) => self.sign_out(&ctx),
+            Some(AccountAction::Switch(i)) => self.switch_account(i, &ctx),
+            Some(AccountAction::AddServer) => {
+                self.flow = Some(Flow::add_server(self.connected.is_some()));
+                self.section = Section::Library;
+            }
+            None => {}
+        }
     }
 
     fn downloads(&mut self, ui: &mut Ui) {
@@ -228,7 +472,19 @@ impl EchoBookUi {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        if self.settings_page == SettingsPage::Sessions {
+            let back = ui.button("⬅ Settings").on_hover_text("Back to settings");
+            if back.clicked() {
+                self.settings_page = SettingsPage::Main;
+            } else if let Some(c) = &mut self.connected {
+                c.sessions_page(ui);
+                return;
+            } else {
+                self.settings_page = SettingsPage::Main;
+            }
+        }
         ui.heading("Settings");
+        self.account_card(ui);
         card(ui, |ui| {
             ui.label(RichText::new("Appearance").strong());
             let ctx = ui.ctx().clone();
@@ -275,6 +531,13 @@ impl EchoBookUi {
     }
 }
 
+enum AccountAction {
+    Sessions,
+    SignOut,
+    Switch(usize),
+    AddServer,
+}
+
 /// Material "filled" button: primary colour, fully rounded.
 pub fn filled_button(ui: &mut Ui, text: &str) -> egui::Response {
     let s = theme::scheme(ui.visuals().dark_mode);
@@ -295,7 +558,7 @@ pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(4.0);
 }
 
-fn empty_state(ui: &mut Ui, icon: &str, title: &str, text: &str) {
+pub(crate) fn empty_state(ui: &mut Ui, icon: &str, title: &str, text: &str) {
     ui.add_space(24.0);
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(icon).size(40.0));
@@ -308,13 +571,156 @@ fn empty_state(ui: &mut Ui, icon: &str, title: &str, text: &str) {
 mod tests {
     use super::*;
 
+    fn frame(app: &mut EchoBookUi, ctx: &egui::Context, width: f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        output.textures_delta.clear();
+    }
+
+    /// Draw frames until `done` holds (background requests finish in between), or give up.
+    fn frames_until(app: &mut EchoBookUi, ctx: &egui::Context, done: impl Fn(&EchoBookUi) -> bool) {
+        for _ in 0..500 {
+            frame(app, ctx, 1024.0);
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the screen never got there");
+    }
+
+    /// Add a server, sign in with a two-factor code, see the libraries, open the devices page
+    /// and sign out, all through the screens against a mock server.
+    #[test]
+    fn sign_in_flow_through_the_screens() {
+        use serde_json::json;
+        let mut server = mockito::Server::new();
+        let j = |v: serde_json::Value| v.to_string();
+        server
+            .mock("GET", "/api/v1/meta")
+            .with_body(j(json!({"version": "1.0.0", "api": {"min": 1, "max": 1},
+                "min_client": {"web": "0.1.0", "desktop": "0.1.0", "mobile": "0.1.0"}})))
+            .create();
+        server
+            .mock("GET", "/api/v1/setup")
+            .with_body(j(json!({"needs_setup": false})))
+            .create();
+        server
+            .mock("POST", "/api/v1/auth/login")
+            .with_body(j(json!({"mfa_required": true, "mfa_token": "t"})))
+            .create();
+        server
+            .mock("POST", "/api/v1/auth/login/mfa")
+            .with_body(j(
+                json!({"access_token": "a", "refresh_token": "r", "expires_in": 900}),
+            ))
+            .create();
+        server
+            .mock("GET", "/api/v1/me")
+            .with_body(j(json!({"id": "u1", "username": "ann", "email": null,
+                "display_name": "Ann", "is_admin": false, "is_active": true,
+                "mfa_enabled": true, "created_at": "2027-01-01T00:00:00Z"})))
+            .create();
+        server
+            .mock("GET", "/api/v1/repos")
+            .with_body(j(json!([{"id": "r1", "name": "Fiction", "slug": "fiction",
+                "description": "", "owner_user_id": "u1", "owner_org_id": null,
+                "location_id": "l1", "path": "p", "path_template": "t", "dlna_enabled": false,
+                "dlna_active": false, "my_permission": "manage",
+                "created_at": "2027-01-01T00:00:00Z"}])))
+            .create();
+        server
+            .mock("GET", "/api/v1/me/sessions")
+            .with_body(j(json!([{"id": "s1", "device_name": "Test",
+                "last_refreshed_at": "2027-01-01T00:00:00Z",
+                "expires_at": "2027-02-01T00:00:00Z"}])))
+            .create();
+        let logout = server
+            .mock("POST", "/api/v1/auth/logout")
+            .with_status(204)
+            .expect(1)
+            .create();
+
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut app = EchoBookUi::new(
+            Platform::Desktop,
+            Entitlements::free(),
+            None,
+            Services::in_memory(echobook_core::meta::Platform::Desktop),
+        );
+        frame(&mut app, &ctx, 1024.0);
+        let Some(Flow::Server(form)) = &mut app.flow else {
+            panic!("expected the add-server screen")
+        };
+        form.url = server.url();
+        form.submit_now = true;
+        frames_until(&mut app, &ctx, |a| {
+            matches!(a.flow, Some(Flow::Credentials(_)))
+        });
+
+        let Some(Flow::Credentials(form)) = &mut app.flow else {
+            unreachable!()
+        };
+        form.username = "ann".into();
+        form.set_password("pw");
+        form.submit_now = true;
+        frames_until(&mut app, &ctx, |a| {
+            matches!(a.flow, Some(Flow::SecondFactor(_)))
+        });
+
+        let Some(Flow::SecondFactor(form)) = &mut app.flow else {
+            unreachable!()
+        };
+        form.code = "123456".into();
+        form.submit_now = true;
+        frames_until(&mut app, &ctx, |a| {
+            a.connected
+                .as_ref()
+                .is_some_and(|c| c.libraries.ready().is_some() && c.account.ready().is_some())
+        });
+        let c = app.connected.as_ref().unwrap();
+        assert_eq!(c.libraries.ready().unwrap()[0].name, "Fiction");
+        assert_eq!(app.services.accounts.active().unwrap().display_name, "Ann");
+
+        // Settings and the devices page draw at both sizes.
+        app.section = Section::Settings;
+        frame(&mut app, &ctx, 360.0);
+        app.settings_page = SettingsPage::Sessions;
+        app.connected.as_mut().unwrap().load_sessions(&ctx);
+        frames_until(&mut app, &ctx, |a| {
+            a.connected
+                .as_ref()
+                .is_some_and(|c| c.sessions.ready().is_some())
+        });
+        frame(&mut app, &ctx, 360.0);
+
+        app.sign_out(&ctx);
+        assert!(app.connected.is_none());
+        assert!(app.services.accounts.list().is_empty());
+        frames_until(&mut app, &ctx, |a| a.signing_out.is_none());
+        logout.assert();
+        assert!(matches!(app.flow, Some(Flow::Server(_))));
+    }
+
     /// Render a few frames of every section at phone and desktop widths without a window,
     /// so layout code runs in CI.
     #[test]
     fn every_section_renders_at_both_sizes() {
         let ctx = egui::Context::default();
         EchoBookUi::setup(&ctx);
-        let mut app = EchoBookUi::new(Platform::Desktop, Entitlements::free(), None);
+        let mut app = EchoBookUi::new(
+            Platform::Desktop,
+            Entitlements::free(),
+            None,
+            Services::in_memory(echobook_core::meta::Platform::Desktop),
+        );
         for width in [360.0, 1024.0] {
             for section in Section::ALL {
                 app.section = section;

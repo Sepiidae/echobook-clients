@@ -1,6 +1,6 @@
 [package]
 name = "echobook-core"
-description = "EchoBook client core: API types, server compatibility, licence keys and feature guards"
+description = "EchoBook client core: API client, sign-in and token storage, server compatibility, licence keys and feature guards"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,9 +12,39 @@ issuer = []
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 ed25519-dalek = "2"
 data-encoding = "2"
+# HTTP: blocking reqwest (it runs its own runtime thread), TLS by rustls with the ring provider (no
+# OpenSSL, no aws-lc build), trusting the system's root certificates.
+# reqwest 0.12 rather than 0.13: 0.13's rustls support always pulls in rustls-platform-verifier
+# and with it webpki-root-certs (CDLA-Permissive-2.0, not in deny.toml). We supply the TLS
+# config ourselves either way.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-manual-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+httpdate = "1"
+# Refresh tokens: keyring-rs (MIT OR Apache-2.0) and its platform stores, with an encrypted-file
+# fallback (ChaCha20-Poly1305) where no store works.
+keyring-core = "1"
+chacha20poly1305 = "0.10"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-native-certs = "0.8"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+# Linux and the BSDs: the Secret Service (GNOME Keyring, KWallet) over D-Bus, in pure Rust.
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
 
 [dev-dependencies]
-serde_json.workspace = true
+mockito = { version = "1", default-features = false }
+tempfile = "3"
