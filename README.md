@@ -42,8 +42,8 @@ so it only works for the account with that email. The format is in
 ```sh
 # maintainer, once: create the signing key (keep it out of the repo, back it up)
 cargo run -p echobook-license -- keygen --out ~/.config/echobook/license-signing.key
-# (already done: the public key is in crates/echobook-core/src/license.rs and the secret
-# is the ECHOBOOK_LICENSE_SIGNING_KEY secret in the "licensing" environment)
+# (already done: the public key is in crates/echobook-core/src/license.rs; keys for sponsors
+# are issued by the maintainer's private echobook-licensing repository)
 
 # per sponsor
 cargo run -p echobook-license -- issue --key ~/.config/echobook/license-signing.key \

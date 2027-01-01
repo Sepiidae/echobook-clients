@@ -37,8 +37,8 @@ const KEY_LEN: usize = BODY_LEN + 64;
 /// The public half of the project's licence signing key (created 2027-01-01 with
 /// `echobook-license keygen`). Hex: 2e0b3c724820d9491fd88bc14f69f203c25a9851974665734797f32833680df0
 ///
-/// The secret half is kept by the maintainer and in the `licensing` environment secret
-/// `ECHOBOOK_LICENSE_SIGNING_KEY` of this repository. It never goes in the code.
+/// The secret half is kept by the maintainer and in the private `echobook-licensing` repository,
+/// which issues keys for sponsors. It never goes in this repository.
 pub const PUBLIC_KEY: [u8; 32] = [
     0x2e, 0x0b, 0x3c, 0x72, 0x48, 0x20, 0xd9, 0x49, 0x1f, 0xd8, 0x8b, 0xc1, 0x4f, 0x69, 0xf2, 0x03,
     0xc2, 0x5a, 0x98, 0x51, 0x97, 0x46, 0x65, 0x73, 0x47, 0x97, 0xf3, 0x28, 0x33, 0x68, 0x0d, 0xf0,
