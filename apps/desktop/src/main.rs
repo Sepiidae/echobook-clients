@@ -1,5 +1,8 @@
 use echobook_core::accounts::default_data_dir;
 use echobook_core::features::Entitlements;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use echobook_ui::{EchoBookUi, Platform, Services};
 
 struct App(EchoBookUi);
@@ -30,10 +33,11 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             EchoBookUi::setup(&cc.egui_ctx);
             let platform = echobook_core::meta::Platform::Desktop;
-            let services = match default_data_dir() {
+            let mut services = match default_data_dir() {
                 Some(dir) => Services::open(platform, &dir),
                 None => Services::in_memory(platform),
             };
+            services.pick_files = Some(Arc::new(pick_files));
             let ui = EchoBookUi::new(
                 Platform::Desktop,
                 entitlements,
@@ -43,4 +47,19 @@ fn main() -> eframe::Result {
             Ok(Box::new(App(ui)))
         }),
     )
+}
+
+/// The system's open-file dialog. Several audio files can be chosen at once (one per chapter).
+fn pick_files() -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Open a book")
+        .add_filter(
+            "Books and audiobooks",
+            &[
+                "epub", "cbz", "pdf", "mp3", "m4b", "m4a", "flac", "ogg", "opus",
+            ],
+        )
+        .add_filter("All files", &["*"])
+        .pick_files()
+        .unwrap_or_default()
 }

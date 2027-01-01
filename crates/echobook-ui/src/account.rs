@@ -10,6 +10,7 @@ use std::sync::Arc;
 use echobook_core::accounts::{Accounts, SavedAccount};
 use echobook_core::echobook::{ClientInfo, EchoBookSource, default_device_name};
 use echobook_core::meta::{Compatibility, Platform as CorePlatform};
+use echobook_core::recents::Recents;
 use echobook_core::source::{
     AccountInfo, Challenge, DeviceSession, Library, LibrarySource, ServerStatus, SignInStep,
 };
@@ -22,10 +23,31 @@ use crate::{card, filled_button, theme};
 
 /// What the screens need from the device: who we are, where sign-ins are kept, and the saved
 /// accounts.
+/// Asks the user for files to open (a native file dialog on desktop). Returns nothing if they
+/// cancel.
+pub type FilePicker = Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>;
+
+/// Opens the sound output for a new player.
+pub type OutputFactory =
+    Arc<dyn Fn() -> echobook_player::Result<Box<dyn echobook_player::AudioOutput>> + Send + Sync>;
+
+/// The default sound card (cpal).
+pub fn default_output() -> echobook_player::Result<Box<dyn echobook_player::AudioOutput>> {
+    Ok(Box::new(
+        echobook_player::cpal_output::CpalOutput::default_device()?,
+    ))
+}
+
 pub struct Services {
     pub client: ClientInfo,
     pub store: Arc<dyn SecretStore>,
     pub accounts: Accounts,
+    /// Recently opened local files and reader settings.
+    pub recents: Recents,
+    /// How to pick local files, where the platform has a file dialog.
+    pub pick_files: Option<FilePicker>,
+    /// Where audiobooks are played.
+    pub audio_output: OutputFactory,
 }
 
 impl Services {
@@ -35,6 +57,9 @@ impl Services {
             client: ClientInfo::current(platform),
             store: open_secure_store(data_dir),
             accounts: Accounts::load(data_dir),
+            recents: Recents::load(data_dir),
+            pick_files: None,
+            audio_output: Arc::new(default_output),
         }
     }
 
@@ -44,6 +69,9 @@ impl Services {
             client: ClientInfo::current(platform),
             store: Arc::new(MemoryStore::default()),
             accounts: Accounts::in_memory(),
+            recents: Recents::in_memory(),
+            pick_files: None,
+            audio_output: Arc::new(default_output),
         }
     }
 }

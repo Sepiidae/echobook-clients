@@ -15,3 +15,5 @@ echobook-core.workspace = true
 echobook-ui.workspace = true
 egui.workspace = true
 eframe = { workspace = true, features = ["accesskit", "clipboard", "links", "wayland", "x11"] }
+# Native file dialogs (MIT). On Linux it talks to the XDG desktop portal over D-Bus, no GTK.
+rfd = "0.18"

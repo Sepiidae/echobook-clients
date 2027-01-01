@@ -1,0 +1,22 @@
+[package]
+name = "echobook-reader"
+description = "EchoBook reading engine: safe EPUB and CBZ parsing, chapter text and locators (no UI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+echobook-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Deflate only (through flate2's pure-Rust backend): EPUB and CBZ files are stored or deflated,
+# and every other method is refused.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+quick-xml = "0.41"
+# Page and illustration decoding, with size limits. Pure Rust decoders only.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[dev-dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
