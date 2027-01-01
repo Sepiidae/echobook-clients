@@ -3,7 +3,7 @@ use echobook_core::features::Entitlements;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use echobook_ui::{EchoBookUi, Platform, Services};
+use echobook_ui::{EchoBookUi, FilePicker, Platform, Services};
 
 struct App(EchoBookUi);
 
@@ -37,7 +37,7 @@ fn main() -> eframe::Result {
                 Some(dir) => Services::open(platform, &dir),
                 None => Services::in_memory(platform),
             };
-            services.pick_files = Some(Arc::new(pick_files));
+            services.pick_files = Some(FilePicker::Blocking(Arc::new(pick_files)));
             let ui = EchoBookUi::new(
                 Platform::Desktop,
                 entitlements,

@@ -26,9 +26,18 @@ use crate::{card, filled_button, theme};
 
 /// What the screens need from the device: who we are, where sign-ins are kept, and the saved
 /// accounts.
-/// Asks the user for files to open (a native file dialog on desktop). Returns nothing if they
-/// cancel.
-pub type FilePicker = Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>;
+/// Asks the user for files to open. Returns nothing if they cancel.
+pub type PickFn = Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>;
+
+/// How the platform picks local files.
+#[derive(Clone)]
+pub enum FilePicker {
+    /// A dialog that runs on the UI thread and blocks it until it closes (desktop).
+    Blocking(PickFn),
+    /// A picker that waits on a background thread (Android, where the UI thread has to keep
+    /// running while the system picker is open).
+    Background(PickFn),
+}
 
 /// Opens the sound output for a new player.
 pub type OutputFactory =
@@ -244,6 +253,11 @@ pub(crate) enum FlowEvent {
 }
 
 impl Flow {
+    /// Adding another server, with an account to go back to: Back (or Cancel) can drop it.
+    pub fn can_cancel(&self) -> bool {
+        matches!(self, Flow::Server(f) if f.can_cancel)
+    }
+
     pub fn add_server(can_cancel: bool) -> Self {
         Flow::Server(ServerForm {
             submit_now: false,
@@ -446,7 +460,8 @@ impl CredentialsForm {
         }
 
         ui.heading("Sign in");
-        ui.label(
+        crate::url_label(
+            ui,
             RichText::new(format!(
                 "{} · {}",
                 self.source.kind().label(),
@@ -729,7 +744,10 @@ impl Connected {
             .map(|a| a.name().to_string())
             .unwrap_or_else(|| self.saved.username.clone());
         ui.heading("Your libraries");
-        ui.label(RichText::new(format!("{name} · {}", self.saved.server)).weak());
+        crate::url_label(
+            ui,
+            RichText::new(format!("{name} · {}", self.saved.server)).weak(),
+        );
         ui.add_space(8.0);
 
         let mut open = None;
@@ -906,14 +924,49 @@ fn labeled_field(
     hint: &str,
     password: bool,
 ) -> Response {
-    let label = ui.label(label);
-    ui.add(
-        TextEdit::singleline(value)
-            .hint_text(hint)
-            .password(password)
-            .desired_width(f32::INFINITY),
-    )
-    .labelled_by(label.id)
+    let label_response = ui.label(label);
+    let field = ui
+        .add(
+            TextEdit::singleline(value)
+                // A stable id: focus must survive the layout changing under it (a phone's
+                // keyboard coming up).
+                .id_salt(("field", label))
+                .hint_text(hint)
+                .password(password)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(label_response.id);
+    if !field.has_focus() {
+        // The field's fill matches the card it sits on: outline it, as Material does, so
+        // it can be found before it is tapped. (Focused, egui outlines it itself.)
+        let s = crate::theme::scheme(ui.visuals().dark_mode);
+        ui.painter().rect_stroke(
+            field.rect,
+            ui.visuals().widgets.inactive.corner_radius,
+            egui::Stroke::new(1.0, s.outline),
+            egui::StrokeKind::Inside,
+        );
+    }
+    keep_in_view(ui, &field);
+    field
+}
+
+/// Scroll a focused field back into view when the visible area changes (a phone's keyboard
+/// coming up covers the bottom of the screen).
+fn keep_in_view(ui: &Ui, field: &Response) {
+    if !field.has_focus() {
+        return;
+    }
+    let area = ui.ctx().content_rect();
+    let key = field.id.with("visible_area");
+    let changed = ui.ctx().data_mut(|d| {
+        let before = d.get_temp::<egui::Rect>(key);
+        d.insert_temp(key, area);
+        before.is_some_and(|b| b != area)
+    });
+    if changed || field.gained_focus() {
+        field.scroll_to_me(Some(egui::Align::Center));
+    }
 }
 
 fn enter_pressed(ui: &Ui, field: &Response) -> bool {

@@ -320,3 +320,79 @@ fn real_files_through_symphonia() {
     std::fs::write(&junk, b"definitely not audio").unwrap();
     assert!(FileSource::open(&junk).is_err());
 }
+
+/// Peak level of the next 100 ms.
+fn peak(e: &mut Engine) -> f32 {
+    let (rate, channels) = e.output_format();
+    let mut buf = vec![0.0f32; rate as usize / 10 * channels];
+    e.render(&mut buf);
+    buf.iter().fold(0.0, |m, s| m.max(s.abs()))
+}
+
+#[test]
+fn ducking_lowers_the_volume_and_focus_brings_it_back() {
+    use echobook_player::remote::{Command, DUCK_VOLUME, Remote};
+    let mut e = engine(&[10]);
+    let mut r = Remote::default();
+    r.apply(&mut e, Command::Play);
+    run(&mut e, 200);
+    let full = peak(&mut e);
+    assert!(full > 0.4, "{full}");
+    r.apply(&mut e, Command::Duck);
+    assert_eq!(e.state(), State::Playing, "ducking doesn't pause");
+    let ducked = peak(&mut e);
+    assert!(
+        (ducked - full * DUCK_VOLUME).abs() < 0.02,
+        "{ducked} vs {full}"
+    );
+    r.apply(&mut e, Command::FocusGained);
+    assert!((peak(&mut e) - full).abs() < 0.02);
+}
+
+#[test]
+fn a_call_pauses_and_resumes_but_a_user_pause_stays() {
+    use echobook_player::remote::{Command, Remote};
+    let mut e = engine(&[10]);
+    let mut r = Remote::default();
+    r.apply(&mut e, Command::Play);
+    r.apply(&mut e, Command::PauseTransient);
+    assert_eq!(e.state(), State::Paused);
+    r.apply(&mut e, Command::FocusGained);
+    assert_eq!(e.state(), State::Playing, "resumes after the call");
+
+    // Paused by the user before the call: the call ending doesn't start it.
+    r.apply(&mut e, Command::Pause);
+    r.apply(&mut e, Command::PauseTransient);
+    r.apply(&mut e, Command::FocusGained);
+    assert_eq!(e.state(), State::Paused);
+
+    // Paused by a call, then the user pressed pause: stays paused.
+    r.apply(&mut e, Command::Play);
+    r.apply(&mut e, Command::PauseTransient);
+    r.apply(&mut e, Command::Pause);
+    r.apply(&mut e, Command::FocusGained);
+    assert_eq!(e.state(), State::Paused);
+}
+
+#[test]
+fn remote_transport() {
+    use echobook_player::remote::{Command, Remote};
+    let mut e = engine(&[60]);
+    let mut r = Remote::default();
+    r.apply(&mut e, Command::Toggle);
+    assert_eq!(e.state(), State::Playing);
+    r.apply(&mut e, Command::Forward);
+    assert!(near(e.position_ms(), 30_000, 100), "{}", e.position_ms());
+    r.apply(&mut e, Command::Back);
+    assert!(near(e.position_ms(), 0, 100));
+    r.apply(&mut e, Command::SeekTo(45_000));
+    assert!(near(e.position_ms(), 45_000, 100));
+    r.apply(&mut e, Command::PreviousChapter);
+    assert!(
+        near(e.position_ms(), 5_000, 100),
+        "back to the chapter start"
+    );
+    r.apply(&mut e, Command::NextChapter);
+    r.apply(&mut e, Command::Pause);
+    assert_eq!(e.state(), State::Paused);
+}

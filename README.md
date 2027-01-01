@@ -37,7 +37,7 @@ Refresh tokens are kept in the system's secure store through
 | macOS | Keychain |
 | Windows | Credential Manager |
 | Linux | Secret Service (GNOME Keyring, KWallet) |
-| Android | SharedPreferences encrypted with a key in the Android Keystore |
+| Android | SharedPreferences encrypted with a key in the Android Keystore (checked on a phone: sign-ins survive an app restart and an update) |
 | No usable store (a Linux desktop without a keyring; iOS for now) | `secrets.json` in the app's data folder, encrypted with ChaCha20-Poly1305. The key is in `secrets.key` beside it, readable only by you, so this guards a copied file or a backup, not someone who can read your data folder |
 
 The list of servers and accounts (no secrets) is `accounts.json` in the data folder:
@@ -88,10 +88,46 @@ cargo test -p echobook-player --test formats --test device -- --ignored
 cargo build --release -p echobook-desktop
 packaging/macos/bundle.sh target/release/echobook 0.1.0 target/macos
 
-# Android library (needs the Android NDK)
+# Android library only (needs the Android NDK)
 cargo install cargo-ndk
 cargo ndk -t arm64-v8a -P 26 rustc -p echobook-mobile --lib --crate-type cdylib
 ```
+
+### Android app
+
+`packaging/android/build-apk.sh` builds the APK without Gradle. It needs `ANDROID_HOME` (an SDK
+with build-tools and a platform), `ANDROID_NDK_HOME`, `cargo-ndk` and a JDK.
+
+```sh
+packaging/android/build-apk.sh --debug          # dist/echobook-android-arm64-debug.apk
+adb install -r dist/echobook-android-arm64-debug.apk
+adb logcat -s EchoBook                          # the app's log (Rust log records and stderr)
+```
+
+Without `ANDROID_KEYSTORE`/`ANDROID_KEYSTORE_PASSWORD` it is signed with the debug key. `--debug`
+builds are debuggable (`adb shell run-as com.sepiidae.echobook`) and keep the screen on while the
+app is in front.
+
+The app is a NativeActivity: the UI and all logic are Rust (`apps/mobile`). A small Java shim in
+`packaging/android/java` covers what NativeActivity can't do. The script compiles it with `javac`
+against the platform's `android.jar`, converts it with `d8`, and puts `classes.dex` beside the
+library. Rust reaches it through JNI (`apps/mobile/src/android.rs`):
+
+| Java | Does |
+|---|---|
+| `EchoBookActivity` | System bar, cutout and keyboard insets; the system file picker (Storage Access Framework); Back on the top screen; ends the process when Android destroys the activity (eframe can't start twice in one process) |
+| `TextInput` | An invisible text editor that the on-screen keyboard types into. NativeActivity's own view isn't one, so Android would close the keyboard and drop what is typed. Rust turns what it queues into egui IME events (`apps/mobile/src/ime.rs`) |
+| `PlaybackService` | Background listening: a media-playback foreground service with a media notification and lock-screen controls, audio focus (pause for a call, lower the volume under a navigation prompt) and a pause when headphones are unplugged. The player stays in Rust; `echobook_player::remote` applies the commands |
+
+Files opened from the picker are copied into the app's storage (`files/books`), so they reopen
+from recent items after the picker's permission lapses. Picking the same file again reuses the
+copy.
+
+To try the reader and player on a phone, `packaging/android/make-test-media.py DIR` (macOS: it uses
+`say` and ffmpeg) makes an EPUB with narration (read-along), a CBZ and an M4B with chapters, all
+original content. Push them with `adb push DIR/. /sdcard/Download/echobook-test/`. To sign in to a
+server on your computer, run it on a port (`echobook serve --port 18080`), then
+`adb reverse tcp:18080 tcp:18080`, and use `http://127.0.0.1:18080` in the app.
 
 ## Supporting the project
 

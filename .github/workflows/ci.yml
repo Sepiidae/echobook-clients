@@ -1,6 +1,6 @@
 name: CI
 
-# Formats, lints and tests on Linux, macOS and Windows, and builds the Android library.
+# Formats, lints and tests on Linux, macOS and Windows, and builds the Android APK.
 # Branch protection on main requires the "CI passed" job at the bottom.
 
 on:
@@ -64,10 +64,17 @@ jobs:
         with:
           key: android
       - run: cargo install --locked cargo-ndk
-      - name: Build libechobook_mobile.so
+      # The library, the Java shim (javac + d8) and the APK around them, signed with a throwaway
+      # debug key. The runner image has the SDK (build-tools, platforms) and a JDK.
+      - name: Build the APK
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          cargo ndk -t arm64-v8a -P 26 rustc -p echobook-mobile --lib --locked --crate-type cdylib
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" CARGO_FLAGS=--locked
+          packaging/android/build-apk.sh --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echobook-android-debug-apk
+          path: dist/echobook-android-arm64-debug.apk
+          retention-days: 14
 
   deny:
     name: Licences and advisories

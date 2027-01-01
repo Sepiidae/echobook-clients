@@ -25,6 +25,15 @@ pub struct ComicView {
     textures: HashMap<usize, Option<TextureHandle>>,
     /// Pages in the order they were loaded, for trimming the cache.
     loaded: Vec<usize>,
+    /// Where a touch or drag on the page started and where it is now, to spot a swipe.
+    swipe: Option<(egui::Pos2, egui::Pos2)>,
+}
+
+/// A mostly sideways drag longer than `min` points turns the page: right-to-left goes on
+/// (`Some(true)`, like →), left-to-right goes back.
+pub fn swipe_turn(from: egui::Pos2, to: egui::Pos2, min: f32) -> Option<bool> {
+    let d = to - from;
+    (d.x.abs() >= min && d.x.abs() > 2.0 * d.y.abs()).then_some(d.x < 0.0)
 }
 
 /// The pages shown together starting from `page`: the cover alone, then pairs (1–2, 3–4 …).
@@ -64,6 +73,7 @@ impl ComicView {
             page,
             textures: HashMap::new(),
             loaded: Vec::new(),
+            swipe: None,
         }
     }
 
@@ -280,6 +290,28 @@ impl ComicView {
                     }
                 });
             });
+        // A swipe turns the page when the pages fit across, so there's nothing to pan sideways.
+        let fits_across = total.x * scale <= avail.x + 1.0;
+        let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        match (&mut self.swipe, down) {
+            (None, true) => {
+                self.swipe = pos
+                    .filter(|p| area.contains(*p) && fits_across)
+                    .map(|p| (p, p));
+            }
+            (Some((_, last)), true) => {
+                if let Some(p) = pos {
+                    *last = p;
+                }
+            }
+            (Some((from, last)), false) => {
+                if let Some(right) = swipe_turn(*from, *last, 48.0) {
+                    turn_to = Some(right);
+                }
+                self.swipe = None;
+            }
+            (None, false) => {}
+        }
         if let Some(right) = turn_to {
             // A tap on the right works like →, whichever way the book reads.
             self.go(right, prefs.comic_spread);
@@ -299,6 +331,22 @@ mod tests {
         assert_eq!(spread_pages(3, true, 4), [3]);
         assert_eq!(spread_pages(9, false, 4), [3]);
         assert_eq!(spread_pages(0, true, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn sideways_swipes_turn_pages() {
+        let p = egui::pos2;
+        assert_eq!(
+            swipe_turn(p(300.0, 400.0), p(100.0, 420.0), 48.0),
+            Some(true)
+        );
+        assert_eq!(
+            swipe_turn(p(100.0, 400.0), p(300.0, 380.0), 48.0),
+            Some(false)
+        );
+        // Too short, or more up-and-down than sideways: a tap or a scroll, not a swipe.
+        assert_eq!(swipe_turn(p(100.0, 400.0), p(130.0, 400.0), 48.0), None);
+        assert_eq!(swipe_turn(p(100.0, 400.0), p(200.0, 600.0), 48.0), None);
     }
 
     #[test]
