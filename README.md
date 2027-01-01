@@ -18,7 +18,8 @@ use. They sync reading and listening progress to the server. Uploads and metadat
 [echobook-web](https://github.com/Sepiidae/echobook-web).
 
 > **Status:** milestone M1: connect to an EchoBook server, sign in (with two-factor codes), list
-> your libraries, see and sign out your devices. The plan is in
+> your libraries, see and sign out your devices. Audiobookshelf servers can be browsed, read and
+> listened to (see below). The plan is in
 > [echobook/docs/ARCHITECTURE.md](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md).
 
 ## Sign-in and tokens
@@ -49,6 +50,29 @@ Tests run against a mock server. To try a real one (an account without two-facto
 ECHOBOOK_TEST_URL=https://echobook.example.com ECHOBOOK_TEST_USER=… ECHOBOOK_TEST_PASSWORD=… \
   cargo test -p echobook-core --test echobook_api -- --ignored
 ```
+
+## Audiobookshelf
+
+The apps can also connect to an [Audiobookshelf](https://www.audiobookshelf.org) server,
+**version 2.26.0 or newer** (written against 3.0.1). Pick "Audiobookshelf" on the add-server
+screen, or leave "Detect automatically" on. Sign in with your password (the refresh token goes in
+the secure store, as above) or with an API key made in Audiobookshelf under Settings → API Keys.
+
+You can browse libraries, books, authors, series and collections, search, read the ebook
+(EPUB and CBZ; PDF downloads but doesn't open yet) and listen. Listening opens an Audiobookshelf
+play session and reports your position every 15 seconds. The audio is downloaded to the offline
+cache in listening order, and playback starts once the first track needed is in. Reading and
+listening progress sync both ways: the latest update wins. Bookmarks can be read, added and
+deleted. Podcast libraries are hidden for now. Nothing in the library itself is ever changed.
+
+To test against a real server:
+
+```sh
+ECHOBOOK_ABS_URL=https://abs.example.com ECHOBOOK_ABS_USER=… ECHOBOOK_ABS_PASSWORD=… \
+  cargo test -p echobook-core --test abs_api -- --ignored
+```
+
+(or `ECHOBOOK_ABS_API_KEY=…` instead of the user and password).
 
 ## Build
 

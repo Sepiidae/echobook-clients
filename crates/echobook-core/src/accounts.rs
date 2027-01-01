@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::abs::AudiobookshelfSource;
 use crate::echobook::{ClientInfo, EchoBookSource};
 use crate::error::{Error, Result};
 use crate::source::{LibrarySource, SourceKind};
@@ -31,7 +32,7 @@ impl SavedAccount {
         } else {
             &self.display_name
         };
-        format!("{name} · {}", self.server)
+        format!("{name} · {} ({})", self.server, self.kind.label())
     }
 
     /// Open this account's server. Nothing is sent over the network yet.
@@ -42,6 +43,12 @@ impl SavedAccount {
     ) -> Result<Arc<dyn LibrarySource>> {
         match self.kind {
             SourceKind::EchoBook => Ok(Arc::new(EchoBookSource::restore(
+                &self.server,
+                client,
+                store,
+                &self.store_key,
+            )?)),
+            SourceKind::Audiobookshelf => Ok(Arc::new(AudiobookshelfSource::restore(
                 &self.server,
                 client,
                 store,

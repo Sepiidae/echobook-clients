@@ -62,6 +62,21 @@ pub struct RecentItem {
     /// An EchoBook `alignment.json` for read-along, if one was chosen.
     #[serde(default)]
     pub alignment: Option<PathBuf>,
+    /// The book on a server this file was downloaded from, whose progress it keeps in sync.
+    #[serde(default)]
+    pub remote: Option<RemoteLink>,
+    /// When `position` (or `audio_position`) last changed, in milliseconds since the Unix epoch.
+    /// Compared with the server's progress: the latest update wins.
+    #[serde(default)]
+    pub changed_ms: Option<i64>,
+}
+
+/// A downloaded copy's book on a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteLink {
+    /// The account's secure-store key (names the server and the user).
+    pub account: String,
+    pub item_id: String,
 }
 
 impl RecentItem {
@@ -76,6 +91,8 @@ impl RecentItem {
             audio: Vec::new(),
             audio_position: None,
             alignment: None,
+            remote: None,
+            changed_ms: None,
         }
     }
 }
@@ -199,6 +216,8 @@ impl Recents {
                 item.audio = old.audio;
             }
             item.alignment = item.alignment.or(old.alignment);
+            item.remote = item.remote.or(old.remote);
+            item.changed_ms = item.changed_ms.or(old.changed_ms);
         }
         item.opened_at = item.opened_at.max(now_secs());
         self.data.items.insert(0, item);

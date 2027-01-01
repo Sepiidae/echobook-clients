@@ -4,15 +4,18 @@
 //! The only things they write to the server are reading/listening progress, bookmarks and device
 //! registration. Uploads and metadata edits belong to the web client.
 
+pub mod abs;
 pub mod accounts;
 pub mod api;
 pub mod date;
+pub mod download;
 pub mod echobook;
 pub mod error;
 pub mod features;
 pub mod license;
 pub mod locator;
 pub mod meta;
+pub mod progress;
 pub mod recents;
 pub mod secret;
 pub mod source;
