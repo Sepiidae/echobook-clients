@@ -160,6 +160,7 @@ mod tests {
             assert!(contrast(s.on_surface_variant, s.surface) >= 4.5);
             assert!(contrast(s.on_primary, s.primary) >= 4.5);
             assert!(contrast(s.on_primary_container, s.primary_container) >= 4.5);
+            assert!(contrast(s.error, s.surface_container) >= 4.5);
         }
     }
 }
