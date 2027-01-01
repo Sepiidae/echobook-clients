@@ -1,24 +1,39 @@
 use echobook_core::features::Entitlements;
+use echobook_ui::{EchoBookUi, Platform};
 
-slint::include_modules!();
+struct App(EchoBookUi);
 
-fn main() -> Result<(), slint::PlatformError> {
-    let window = AppWindow::new()?;
-    window.set_version(env!("CARGO_PKG_VERSION").into());
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.show(ui);
+    }
+}
 
+fn main() -> eframe::Result {
     // Until sign-in exists (M6), the licence key and account email can come from the environment.
     // Later the server stores the key on the account and every device fetches it.
     let key = std::env::var("ECHOBOOK_LICENSE_KEY").ok();
     let email = std::env::var("ECHOBOOK_ACCOUNT_EMAIL").unwrap_or_default();
     let (entitlements, problem) = Entitlements::from_license_or_free(key.as_deref(), &email);
-    if let Some(problem) = problem {
-        eprintln!("licence: {problem}");
-    }
-    let tier = if entitlements.is_supporter() {
-        "Supporter"
-    } else {
-        "Free"
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("EchoBook")
+            .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([360.0, 480.0]),
+        ..Default::default()
     };
-    window.set_tier(tier.into());
-    window.run()
+    eframe::run_native(
+        "EchoBook",
+        options,
+        Box::new(move |cc| {
+            EchoBookUi::setup(&cc.egui_ctx);
+            let ui = EchoBookUi::new(
+                Platform::Desktop,
+                entitlements,
+                problem.map(|p| p.to_string()),
+            );
+            Ok(Box::new(App(ui)))
+        }),
+    )
 }

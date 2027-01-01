@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 echobook-core.workspace = true
-slint = { workspace = true, features = ["backend-winit", "renderer-femtovg", "accessibility"] }
-
-[build-dependencies]
-slint-build.workspace = true
+echobook-ui.workspace = true
+egui.workspace = true
+eframe = { workspace = true, features = ["accesskit", "clipboard", "links", "wayland", "x11"] }
