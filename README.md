@@ -23,6 +23,10 @@ use. They sync reading and listening progress to the server. Uploads and metadat
 cargo run -p echobook-desktop
 cargo test --workspace
 
+# macOS app: builds target/macos/EchoBook.app (then drag it to /Applications)
+cargo build --release -p echobook-desktop
+packaging/macos/bundle.sh target/release/echobook 0.1.0 target/macos
+
 # Android (needs the NDK, an SDK platform and a JDK)
 cargo install cargo-ndk
 cargo ndk -t arm64-v8a -P 26 build -p echobook-mobile --lib
