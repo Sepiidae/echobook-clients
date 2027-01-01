@@ -7,17 +7,19 @@ license.workspace = true
 repository.workspace = true
 
 [lib]
-crate-type = ["lib", "cdylib"]
+# The Android build adds --crate-type cdylib (see README); on other hosts this is a plain library
+# so CI can build and test it.
+crate-type = ["lib"]
 
 [dependencies]
 echobook-core.workspace = true
-slint = { workspace = true, features = ["renderer-femtovg"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-slint = { workspace = true, features = ["backend-android-activity-06"] }
+echobook-ui.workspace = true
+egui.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-slint = { workspace = true, features = ["backend-winit"] }
+eframe = { workspace = true, features = ["wayland", "x11"] }
 
-[build-dependencies]
-slint-build.workspace = true
+# Android: NativeActivity (no Java code), as in RustyAmp.
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { workspace = true, features = ["android-native-activity"] }
+android-activity = { version = "0.6", features = ["native-activity"] }

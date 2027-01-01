@@ -1,7 +1,7 @@
 # Instructions for AI agents (Claude Code, Codex, Copilot, Cursor and others)
 
 This is **EchoBook clients**: the Rust desktop app (Windows, macOS, Linux) and mobile app (Android,
-iOS), with a Slint UI in the **Material** style. Repository: <https://github.com/Sepiidae/echobook-clients>.
+iOS), with an egui/eframe UI in a **Material 3** style. Repository: <https://github.com/Sepiidae/echobook-clients>.
 Use the `gh` CLI. Read the plan first:
 <https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md>.
 `CLAUDE.md` points here: this file is the single source of agent instructions.
@@ -24,15 +24,16 @@ Never put secrets, tokens, personal data or anyone's library contents in issues,
 - Before every commit, all of these must pass:
   `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`.
 - Run the desktop app: `cargo run -p echobook-desktop`.
-- Android: `cargo ndk -t arm64-v8a -P 26 build -p echobook-mobile --lib`. Set `ANDROID_HOME`,
-  `ANDROID_NDK_HOME`, and `ANDROID_JAR` if the Slint build script can't find `android.jar`.
+- Android: `cargo ndk -t arm64-v8a -P 26 rustc -p echobook-mobile --lib --crate-type cdylib`
+  (set `ANDROID_HOME` and `ANDROID_NDK_HOME`). The library is an eframe NativeActivity with
+  `android_main`; keep `crate-type = ["lib"]` in `Cargo.toml` so desktop tests still link.
 
 ## Rules
 
 - **Read-only clients.** The only writes to the server are progress, bookmarks and device
   registration. No uploads, metadata edits or admin actions: those belong in `echobook-web`.
-- **Logic lives in `crates/echobook-core`**, shared by desktop and mobile. The apps are thin UI
-  shells. Core code must not depend on Slint.
+- **Logic lives in `crates/echobook-core`**, shared by desktop and mobile. The screens live in
+  `crates/echobook-ui`; the apps are thin eframe shells. Core code must not depend on egui.
 - **Feature gates live only in `echobook-core::features`.** Call `Entitlements::guard(Feature::X)`
   before a supporter feature starts and show the `Locked` message. Never scatter tier checks
   anywhere else. Only nice-to-have, top-level features may be gated. Reading, listening, streaming,
@@ -49,8 +50,11 @@ Never put secrets, tokens, personal data or anyone's library contents in issues,
   client is too old, stop writing progress and ask the user to update.
 - **Offline first.** Anything the user downloaded must keep working without a network. Progress made
   offline is queued and sent later. Never drop it.
-- **Material style:** the Slint `material` style is set in each `build.rs`. Use std-widgets, keep
-  text readable at 200% scale, and label every icon-only control for screen readers.
+- **Material style:** colours, spacing and type come from `echobook_ui::theme` (Material 3, light
+  and dark). Don't hard-code colours in screens; keep the contrast test passing, keep text readable
+  at 200% scale, and give every icon-only control an accessible label (AccessKit is enabled).
+- **No paid or copyleft UI toolkits.** The maintainer chose egui over Slint for its licence (ADR 0006
+  in the echobook repository).
 - Tokens go in the OS keychain (`keyring`), never in plain files.
 - Only use dependencies under permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib). `cargo deny check`
   enforces this.

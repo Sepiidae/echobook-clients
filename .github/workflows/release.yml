@@ -37,7 +37,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev
       - run: cargo build --release --locked -p echobook-desktop
       - name: Archive
         shell: bash
@@ -60,8 +60,9 @@ jobs:
       - run: cargo install --locked cargo-ndk
       - run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          export ANDROID_JAR="$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
-          cargo ndk -t arm64-v8a -P 26 -o jniLibs build --release -p echobook-mobile --lib --locked
+          cargo ndk -t arm64-v8a -P 26 rustc --release -p echobook-mobile --lib --locked --crate-type cdylib
+          mkdir -p jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libechobook_mobile.so jniLibs/arm64-v8a/
           zip -r echobook-mobile-${GITHUB_REF_NAME}-android-jnilibs.zip jniLibs
       - uses: actions/upload-artifact@v4
         with:

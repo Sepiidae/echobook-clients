@@ -1,11 +1,12 @@
 # EchoBook clients
 
 The native [EchoBook](https://github.com/Sepiidae/echobook) apps, written in Rust with a
-[Slint](https://slint.dev) Material Design UI.
+Material Design 3 UI drawn with [egui](https://github.com/emilk/egui) (MIT/Apache-2.0).
 
 | Path | What |
 |---|---|
 | `crates/echobook-core` | Shared core: API types, server compatibility, feature gates (entitlements). Later: API client, offline cache, progress sync |
+| `crates/echobook-ui` | The egui UI and Material 3 theme shared by desktop and mobile |
 | `apps/desktop` | Windows, macOS and Linux app |
 | `apps/mobile` | Android and iOS app |
 | `tools/echobook-license` | Maintainer tool that issues supporter licence keys |
@@ -27,9 +28,9 @@ cargo test --workspace
 cargo build --release -p echobook-desktop
 packaging/macos/bundle.sh target/release/echobook 0.1.0 target/macos
 
-# Android (needs the NDK, an SDK platform and a JDK)
+# Android library (needs the Android NDK)
 cargo install cargo-ndk
-cargo ndk -t arm64-v8a -P 26 build -p echobook-mobile --lib
+cargo ndk -t arm64-v8a -P 26 rustc -p echobook-mobile --lib --crate-type cdylib
 ```
 
 ## Supporting the project

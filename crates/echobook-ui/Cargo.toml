@@ -1,0 +1,11 @@
+[package]
+name = "echobook-ui"
+description = "EchoBook's shared egui screens and Material 3 theme (desktop and mobile)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+echobook-core.workspace = true
+egui.workspace = true
