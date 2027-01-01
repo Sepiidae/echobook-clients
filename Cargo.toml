@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/echobook-core", "crates/echobook-reader", "crates/echobook-ui", "apps/desktop", "apps/mobile", "tools/echobook-license"]
+members = ["crates/echobook-core", "crates/echobook-player", "crates/echobook-reader", "crates/echobook-ui", "apps/desktop", "apps/mobile", "tools/echobook-license"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/Sepiidae/echobook-clients"
 
 [workspace.dependencies]
 echobook-core = { path = "crates/echobook-core" }
+echobook-player = { path = "crates/echobook-player" }
 echobook-reader = { path = "crates/echobook-reader" }
 echobook-ui = { path = "crates/echobook-ui" }
 egui = "0.38"

@@ -1,0 +1,24 @@
+[package]
+name = "echobook-player"
+description = "EchoBook listening engine: decoding, chapters, speed with pitch kept, sleep timer (no UI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["cpal"]
+# Sound output through cpal. Without it the engine still decodes and runs (tests, headless).
+cpal = ["dep:cpal"]
+
+[dependencies]
+thiserror.workspace = true
+# Decoding: symphonia (MPL-2.0, used unmodified; see deny.toml). MP3, AAC in MP4/M4B, FLAC,
+# Ogg Vorbis. No GPL/LGPL codecs.
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "pcm", "wav"] }
+# Opus in Ogg: a pure-Rust decoder (MIT OR Apache-2.0) behind symphonia's Decoder trait.
+opus-decoder = "0.1"
+cpal = { version = "0.18", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

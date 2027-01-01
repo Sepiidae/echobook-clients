@@ -7,6 +7,7 @@
 pub mod account;
 pub mod comic;
 pub mod library;
+pub mod player;
 pub mod reader;
 pub mod theme;
 
@@ -82,15 +83,8 @@ pub enum ViewerEvent {
 pub enum Viewer {
     Epub(Box<reader::EpubView>),
     Comic(Box<comic::ComicView>),
-}
-
-impl Viewer {
-    pub fn path(&self) -> &std::path::Path {
-        match self {
-            Viewer::Epub(v) => &v.path,
-            Viewer::Comic(v) => &v.path,
-        }
-    }
+    /// The audiobook player; the session itself is [`EchoBookUi::audio`].
+    Audio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +114,8 @@ pub struct EchoBookUi {
     pub viewer: Option<Viewer>,
     /// Reader settings (font size, page colours, comic fit), saved with the recent items.
     pub prefs: ReaderPrefs,
+    /// The audiobook loaded into the player, if any.
+    pub audio: Option<player::AudioSession>,
 }
 
 impl EchoBookUi {
@@ -144,6 +140,7 @@ impl EchoBookUi {
             started: false,
             viewer: None,
             prefs,
+            audio: None,
         }
     }
 
@@ -188,11 +185,25 @@ impl EchoBookUi {
             Some(ItemKind::Pdf) => Err("PDF files can't be opened yet: PDF support is \
                  coming in a later version. EPUBs and comics (CBZ) work now."
                 .into()),
-            Some(ItemKind::Audio) => Err(
-                "Audiobooks can't be played yet: the player is coming in the next update.".into(),
-            ),
+            Some(ItemKind::Audio) => {
+                // A saved audiobook reopens with all its files.
+                let paths = match &saved {
+                    Some(s) if paths.len() == 1 && s.audio.len() > 1 => s.audio.clone(),
+                    _ => paths.clone(),
+                };
+                let start = match saved.as_ref().and_then(|s| s.position) {
+                    Some(Position::Audio(a)) => Some(a),
+                    _ => None,
+                };
+                self.open_audio(first.clone(), &paths, start).map(|book| {
+                    let mut item = RecentItem::new(ItemKind::Audio, first.clone(), book.title);
+                    item.author = book.author;
+                    item.audio = paths;
+                    (Viewer::Audio, item)
+                })
+            }
             None => Err(format!(
-                "EchoBook can't open {}: it opens EPUB books and CBZ comics.",
+                "EchoBook can't open {}: it opens EPUB books, CBZ comics and audiobooks.",
                 first.display()
             )),
         };
@@ -207,19 +218,41 @@ impl EchoBookUi {
         }
     }
 
-    /// Draw the open book. Returns false once it has been closed.
+    /// Load audio files into a new player session.
+    fn open_audio(
+        &mut self,
+        key: PathBuf,
+        paths: &[PathBuf],
+        start: Option<echobook_core::locator::AudioPosition>,
+    ) -> Result<echobook_player::AudioBook, String> {
+        let (book, opener) = echobook_player::AudioBook::open(paths).map_err(|e| e.to_string())?;
+        let output = (self.services.audio_output)().map_err(|e| e.to_string())?;
+        let session = player::AudioSession::new(key, output, book.clone(), Box::new(opener), start)
+            .map_err(|e| e.to_string())?;
+        self.audio = Some(session);
+        Ok(book)
+    }
+
+    /// Draw the open book.
     fn show_viewer(&mut self, ui: &mut Ui) {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
-        let events = match viewer {
-            Viewer::Epub(v) => v.show(ui, &mut self.prefs),
-            Viewer::Comic(v) => v.show(ui, &mut self.prefs),
+        let (path, events) = match viewer {
+            Viewer::Epub(v) => (v.path.clone(), v.show(ui, &mut self.prefs)),
+            Viewer::Comic(v) => (v.path.clone(), v.show(ui, &mut self.prefs)),
+            Viewer::Audio => match &mut self.audio {
+                Some(a) => (a.key.clone(), a.show(ui, &self.entitlements)),
+                None => (PathBuf::new(), vec![ViewerEvent::Close]),
+            },
         };
-        let path = viewer.path().to_path_buf();
         for event in events {
             match event {
                 ViewerEvent::Close => {
+                    if matches!(self.viewer, Some(Viewer::Audio)) {
+                        // Closing the player stops it.
+                        self.audio = None;
+                    }
                     self.viewer = None;
                     self.section = Section::Continue;
                 }
@@ -976,5 +1009,77 @@ mod tests {
         assert!(app.notice.as_deref().unwrap().contains("PDF"));
         app.section = Section::Continue;
         frame(&mut app, &ctx, 360.0);
+    }
+
+    /// A mono 16-bit WAV of a quiet tone.
+    fn wav(path: &std::path::Path, secs: u32) {
+        let rate = 8_000u32;
+        let n = rate * secs;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + n * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 1, 0]); // PCM, mono
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&[2, 0, 16, 0]); // block align, bits
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(n * 2).to_le_bytes());
+        b.extend(std::iter::repeat_n([0u8, 1u8], n as usize).flatten());
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Open a two-file audiobook without a sound card, drive it with the keyboard, close it, and
+    /// reopen it where it stopped.
+    #[test]
+    fn audiobooks_play_and_remember_their_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("01 One.wav");
+        let b = dir.path().join("02 Two.wav");
+        wav(&a, 40);
+        wav(&b, 40);
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut services = Services::in_memory(echobook_core::meta::Platform::Desktop);
+        services.audio_output = std::sync::Arc::new(|| {
+            Ok(Box::new(echobook_player::NullOutput {
+                rate: 8_000,
+                channels: 1,
+            }))
+        });
+        let mut app = EchoBookUi::new(Platform::Desktop, Entitlements::free(), None, services);
+        app.open_files(vec![a.clone(), b.clone()]);
+        assert!(
+            matches!(app.viewer, Some(Viewer::Audio)),
+            "{:?}",
+            app.notice
+        );
+        frame(&mut app, &ctx, 360.0);
+        frame(&mut app, &ctx, 1024.0);
+        key(&ctx, &mut app, egui::Key::Space);
+        assert_eq!(
+            app.audio.as_ref().unwrap().status().state,
+            echobook_player::State::Playing
+        );
+        key(&ctx, &mut app, egui::Key::Space);
+        key(&ctx, &mut app, egui::Key::ArrowRight);
+        key(&ctx, &mut app, egui::Key::ArrowRight);
+        assert_eq!(app.audio.as_ref().unwrap().status().position_ms, 60_000);
+        key(&ctx, &mut app, egui::Key::Escape);
+        assert!(app.audio.is_none());
+        let item = app.services.recents.get(&a).unwrap();
+        assert_eq!(item.audio.len(), 2);
+        assert_eq!(
+            item.position,
+            Some(Position::Audio(echobook_core::locator::AudioPosition {
+                track: 1,
+                ms: 20_000
+            }))
+        );
+        // Reopening from the recent list brings back both files and the place.
+        app.open_files(vec![a.clone()]);
+        let s = app.audio.as_ref().unwrap().status();
+        assert_eq!((s.track, s.position_ms), (1, 60_000));
     }
 }

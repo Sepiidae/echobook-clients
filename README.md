@@ -7,6 +7,7 @@ Material Design 3 UI drawn with [egui](https://github.com/emilk/egui) (MIT/Apach
 |---|---|
 | `crates/echobook-core` | Shared core: API client, sign-in and token storage, server compatibility, feature gates (entitlements). Later: offline cache, progress sync |
 | `crates/echobook-reader` | Reading engine: safe zip access, EPUB (spine, contents, chapters as blocks), CBZ comics, text locators. No UI |
+| `crates/echobook-player` | Listening engine: symphonia decoding (MP3, M4B/M4A, FLAC, Ogg Vorbis/Opus), chapters, speed with pitch kept, sleep timer, cpal output. No UI |
 | `crates/echobook-ui` | The egui UI and Material 3 theme shared by desktop and mobile |
 | `apps/desktop` | Windows, macOS and Linux app |
 | `apps/mobile` | Android and iOS app |
@@ -51,9 +52,13 @@ ECHOBOOK_TEST_URL=https://echobook.example.com ECHOBOOK_TEST_USER=… ECHOBOOK_T
 
 ## Build
 
+Linux needs `libxkbcommon-dev libgl1-mesa-dev libasound2-dev` (ALSA, for sound).
+
 ```sh
 cargo run -p echobook-desktop
 cargo test --workspace
+# Real audio files (needs ffmpeg) and the sound card:
+cargo test -p echobook-player --test formats --test device -- --ignored
 
 # macOS app: builds target/macos/EchoBook.app (then drag it to /Applications)
 cargo build --release -p echobook-desktop

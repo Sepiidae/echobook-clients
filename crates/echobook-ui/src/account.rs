@@ -27,6 +27,17 @@ use crate::{card, filled_button, theme};
 /// cancel.
 pub type FilePicker = Arc<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>;
 
+/// Opens the sound output for a new player.
+pub type OutputFactory =
+    Arc<dyn Fn() -> echobook_player::Result<Box<dyn echobook_player::AudioOutput>> + Send + Sync>;
+
+/// The default sound card (cpal).
+pub fn default_output() -> echobook_player::Result<Box<dyn echobook_player::AudioOutput>> {
+    Ok(Box::new(
+        echobook_player::cpal_output::CpalOutput::default_device()?,
+    ))
+}
+
 pub struct Services {
     pub client: ClientInfo,
     pub store: Arc<dyn SecretStore>,
@@ -35,6 +46,8 @@ pub struct Services {
     pub recents: Recents,
     /// How to pick local files, where the platform has a file dialog.
     pub pick_files: Option<FilePicker>,
+    /// Where audiobooks are played.
+    pub audio_output: OutputFactory,
 }
 
 impl Services {
@@ -46,6 +59,7 @@ impl Services {
             accounts: Accounts::load(data_dir),
             recents: Recents::load(data_dir),
             pick_files: None,
+            audio_output: Arc::new(default_output),
         }
     }
 
@@ -57,6 +71,7 @@ impl Services {
             accounts: Accounts::in_memory(),
             recents: Recents::in_memory(),
             pick_files: None,
+            audio_output: Arc::new(default_output),
         }
     }
 }
