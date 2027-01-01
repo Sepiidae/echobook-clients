@@ -37,7 +37,7 @@ Refresh tokens are kept in the system's secure store through
 | macOS | Keychain |
 | Windows | Credential Manager |
 | Linux | Secret Service (GNOME Keyring, KWallet) |
-| Android | SharedPreferences encrypted with a key in the Android Keystore |
+| Android | SharedPreferences encrypted with a key in the Android Keystore (checked on a phone: sign-ins survive an app restart and an update) |
 | No usable store (a Linux desktop without a keyring; iOS for now) | `secrets.json` in the app's data folder, encrypted with ChaCha20-Poly1305. The key is in `secrets.key` beside it, readable only by you, so this guards a copied file or a backup, not someone who can read your data folder |
 
 The list of servers and accounts (no secrets) is `accounts.json` in the data folder:
