@@ -77,12 +77,8 @@ impl eframe::App for App {
 #[cfg(target_os = "android")]
 impl App {
     fn sync_device(&mut self, ctx: &egui::Context) {
-        // egui asks for text input while a text field has focus.
-        let keyboard = ctx.output(|o| {
-            o.ime
-                .as_ref()
-                .map(|i| i.purpose == egui::IMEPurpose::Password)
-        });
+        // egui asks for text input while a text field has focus. Only the shim acts on it.
+        let keyboard = ime::take_keyboard_request(ctx);
         if keyboard != self.device.keyboard {
             self.device.keyboard = keyboard;
             android::show_keyboard(keyboard.is_some(), keyboard == Some(true));

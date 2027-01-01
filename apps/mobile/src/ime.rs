@@ -32,6 +32,19 @@ pub fn to_events(message: &str) -> Vec<Event> {
     }
 }
 
+/// Whether a text field wants the keyboard this frame: None if not, else whether it's for a
+/// password. Call it at the end of the frame.
+///
+/// It also takes egui's text-input request out of the frame's output, so eframe never sees it.
+/// The Java shim alone shows and hides the keyboard: if eframe saw the request too, it would ask
+/// Android for a keyboard on NativeActivity's own view, which isn't a text editor. Android shows
+/// that keyboard, hides it again at once, and the two requests race, so the keyboard opens,
+/// closes and flashes when a field is tapped.
+pub fn take_keyboard_request(ctx: &egui::Context) -> Option<bool> {
+    ctx.output_mut(|o| o.ime.take())
+        .map(|i| i.purpose == egui::IMEPurpose::Password)
+}
+
 fn press(key: Key) -> [Event; 2] {
     [true, false].map(|pressed| Event::Key {
         key,
@@ -45,6 +58,35 @@ fn press(key: Key) -> [Event; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A focused field asks for the keyboard (a password keyboard for a password field), and
+    /// the request doesn't reach eframe, which would fight the shim over the keyboard.
+    #[test]
+    fn a_focused_field_asks_the_shim_not_eframe_for_the_keyboard() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for (password, focus) in [(false, true), (true, true), (false, false)] {
+            let mut asked = None;
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut text)
+                            .id_salt("field")
+                            .password(password),
+                    );
+                    if focus {
+                        r.request_focus();
+                    } else {
+                        r.surrender_focus();
+                    }
+                    asked = take_keyboard_request(ui.ctx());
+                });
+                out.textures_delta.clear();
+                assert!(out.platform_output.ime.is_none(), "eframe saw the request");
+            }
+            assert_eq!(asked, focus.then_some(password));
+        }
+    }
 
     /// Type into a real text field and read it back.
     fn type_into(messages: &[&str]) -> (String, bool) {

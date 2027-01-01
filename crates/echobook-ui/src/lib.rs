@@ -2141,6 +2141,72 @@ mod tests {
         assert_eq!(app.section, Section::Settings);
     }
 
+    /// Tapping the server address field keeps the keyboard up: the field keeps focus (and so
+    /// asks for the keyboard) every frame, also once the keyboard's inset shrinks the screen.
+    #[test]
+    fn the_server_address_field_keeps_the_keyboard_up() {
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        ctx.enable_accesskit();
+        let mut app = EchoBookUi::new(
+            Platform::Mobile,
+            Entitlements::free(),
+            None,
+            Services::in_memory(echobook_core::meta::Platform::Mobile),
+        );
+        app.flow = Some(Flow::add_server(true));
+        let (w, h) = (360.0, 1000.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        let mut log = Vec::new();
+        let mut run = |events: Vec<egui::Event>, keyboard: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
+                    top: 24.0,
+                    bottom: 48f32.max(keyboard),
+                    ..Default::default()
+                })),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.show(ui));
+            out.textures_delta.clear();
+            log.push(out.platform_output.ime.is_some());
+            out.platform_output.accesskit_update
+        };
+        run(vec![], 0.0);
+        run(vec![], 0.0);
+        let tree = run(vec![], 0.0).expect("accesskit");
+        let field = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == egui::accesskit::Role::TextInput
+                    && n.placeholder() == Some("https://books.example.com")
+            })
+            .map(|(_, n)| n.bounds().expect("bounds"))
+            .expect("the server address field");
+        let at = egui::pos2(field.x0 as f32 + 40.0, field.y0 as f32 + 8.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(at)], 0.0);
+        run(vec![button(true)], 0.0);
+        run(vec![button(false), egui::Event::PointerGone], 0.0);
+        // The keyboard slides up over a few frames.
+        for keyboard in [0.0, 100.0, 200.0, 300.0, 300.0, 300.0, 300.0] {
+            run(vec![], keyboard);
+        }
+        let after_tap = &log[5..];
+        assert!(
+            after_tap.iter().all(|&up| up),
+            "keyboard per frame: {log:?}"
+        );
+    }
+
     /// The Android Back button closes the contents panel, then the book, then goes back to the
     /// first section, and only then says there's nothing left (the app goes to the background).
     #[test]
