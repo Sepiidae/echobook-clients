@@ -5,13 +5,20 @@
 //! in `echobook-core`.
 
 pub mod account;
+pub mod comic;
+pub mod library;
+pub mod reader;
 pub mod theme;
 
-pub use account::Services;
+pub use account::{FilePicker, Services};
 
 use account::{Connected, Flow, FlowEvent};
+use std::path::PathBuf;
+
 use echobook_core::accounts::SavedAccount;
 use echobook_core::features::{Entitlements, Feature, Locked, SPONSOR_URL};
+use echobook_core::locator::Position;
+use echobook_core::recents::{ItemKind, ReaderPrefs, RecentItem};
 use echobook_core::task::Task;
 use egui::{Align, Button, Color32, Layout, RichText, Ui};
 
@@ -61,6 +68,31 @@ pub enum Platform {
     Mobile,
 }
 
+/// What a reader, comic viewer or player asks of the app.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewerEvent {
+    Close,
+    /// The reader moved: save the position.
+    Moved(Position),
+    /// The user tapped a place in the text (read-along seeks the audio there).
+    Tapped(Position),
+}
+
+/// A book open full screen.
+pub enum Viewer {
+    Epub(Box<reader::EpubView>),
+    Comic(Box<comic::ComicView>),
+}
+
+impl Viewer {
+    pub fn path(&self) -> &std::path::Path {
+        match self {
+            Viewer::Epub(v) => &v.path,
+            Viewer::Comic(v) => &v.path,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     Main,
@@ -84,6 +116,10 @@ pub struct EchoBookUi {
     signing_out: Option<Task<echobook_core::Result<()>>>,
     /// Whether the saved active account has been opened.
     started: bool,
+    /// The book open full screen, if any.
+    pub viewer: Option<Viewer>,
+    /// Reader settings (font size, page colours, comic fit), saved with the recent items.
+    pub prefs: ReaderPrefs,
 }
 
 impl EchoBookUi {
@@ -93,6 +129,7 @@ impl EchoBookUi {
         license_problem: Option<String>,
         services: Services,
     ) -> Self {
+        let prefs = services.recents.prefs();
         Self {
             section: Section::Library,
             entitlements,
@@ -105,6 +142,98 @@ impl EchoBookUi {
             settings_page: SettingsPage::Main,
             signing_out: None,
             started: false,
+            viewer: None,
+            prefs,
+        }
+    }
+
+    /// Open local files: an EPUB, a comic, or audio. Problems are shown as a notice.
+    pub fn open_files(&mut self, paths: Vec<PathBuf>) {
+        let Some(first) = paths.first().cloned() else {
+            return;
+        };
+        let saved = self.services.recents.get(&first).cloned();
+        let name = first
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let result: Result<(Viewer, RecentItem), String> = match ItemKind::from_path(&first) {
+            Some(ItemKind::Epub) => echobook_reader::Epub::open(&first)
+                .map(|book| {
+                    let start = match saved.as_ref().and_then(|s| s.position) {
+                        Some(Position::Text(l)) => Some(l),
+                        _ => None,
+                    };
+                    let mut item = RecentItem::new(ItemKind::Epub, first.clone(), name.clone());
+                    if !book.metadata.title.is_empty() {
+                        item.title = book.metadata.title.clone();
+                    }
+                    item.author = (!book.metadata.authors.is_empty())
+                        .then(|| book.metadata.authors.join(", "));
+                    let view = reader::EpubView::new(first.clone(), book, start);
+                    (Viewer::Epub(Box::new(view)), item)
+                })
+                .map_err(|e| e.to_string()),
+            Some(ItemKind::Comic) => echobook_reader::Comic::open(&first)
+                .map(|c| {
+                    let start = match saved.as_ref().and_then(|s| s.position) {
+                        Some(Position::Page { page }) => Some(page),
+                        _ => None,
+                    };
+                    let view = comic::ComicView::new(first.clone(), c, start);
+                    let item = RecentItem::new(ItemKind::Comic, first.clone(), view.title());
+                    (Viewer::Comic(Box::new(view)), item)
+                })
+                .map_err(|e| e.to_string()),
+            Some(ItemKind::Pdf) => Err("PDF files can't be opened yet: PDF support is \
+                 coming in a later version. EPUBs and comics (CBZ) work now."
+                .into()),
+            Some(ItemKind::Audio) => Err(
+                "Audiobooks can't be played yet: the player is coming in the next update.".into(),
+            ),
+            None => Err(format!(
+                "EchoBook can't open {}: it opens EPUB books and CBZ comics.",
+                first.display()
+            )),
+        };
+        match result {
+            Ok((viewer, item)) => {
+                if let Err(e) = self.services.recents.opened(item) {
+                    self.notice = Some(format!("Couldn't save the recent items: {e}"));
+                }
+                self.viewer = Some(viewer);
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    /// Draw the open book. Returns false once it has been closed.
+    fn show_viewer(&mut self, ui: &mut Ui) {
+        let Some(viewer) = &mut self.viewer else {
+            return;
+        };
+        let events = match viewer {
+            Viewer::Epub(v) => v.show(ui, &mut self.prefs),
+            Viewer::Comic(v) => v.show(ui, &mut self.prefs),
+        };
+        let path = viewer.path().to_path_buf();
+        for event in events {
+            match event {
+                ViewerEvent::Close => {
+                    self.viewer = None;
+                    self.section = Section::Continue;
+                }
+                ViewerEvent::Moved(position) => {
+                    let _ = self
+                        .services
+                        .recents
+                        .update(&path, |i| i.position = Some(position));
+                }
+                ViewerEvent::Tapped(_) => {}
+            }
+        }
+        if let Err(e) = self.services.recents.set_prefs(self.prefs) {
+            self.notice = Some(format!("Couldn't save the reader settings: {e}"));
         }
     }
 
@@ -238,6 +367,10 @@ impl EchoBookUi {
     /// Draw one frame.
     pub fn show(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
+        if self.viewer.is_some() {
+            self.show_viewer(ui);
+            return;
+        }
         let compact = ui.available_width() < COMPACT_WIDTH;
         let s = theme::scheme(ui.visuals().dark_mode);
 
@@ -302,12 +435,13 @@ impl EchoBookUi {
                     ui.set_max_width(720.0);
                     match self.section {
                         Section::Library => self.library(ui),
-                        Section::Continue => empty_state(
-                            ui,
-                            "▶",
-                            "Nothing in progress",
-                            "Books you're reading or listening to will show up here.",
-                        ),
+                        Section::Continue => match library::show(ui, &self.services) {
+                            Some(library::LibraryAction::Open(paths)) => self.open_files(paths),
+                            Some(library::LibraryAction::Remove(path)) => {
+                                let _ = self.services.recents.remove(&path);
+                            }
+                            None => {}
+                        },
                         Section::Downloads => self.downloads(ui),
                         Section::Settings => self.settings(ui),
                     }
@@ -538,6 +672,13 @@ enum AccountAction {
     AddServer,
 }
 
+/// A button showing only a symbol, with a tooltip and an accessible name.
+pub fn icon_button(ui: &mut Ui, icon: &str, label: &str) -> egui::Response {
+    let response = ui.button(icon).on_hover_text(label);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+}
+
 /// Material "filled" button: primary colour, fully rounded.
 pub fn filled_button(ui: &mut Ui, text: &str) -> egui::Response {
     let s = theme::scheme(ui.visuals().dark_mode);
@@ -566,6 +707,10 @@ pub(crate) fn empty_state(ui: &mut Ui, icon: &str, title: &str, text: &str) {
         ui.label(text);
     });
 }
+
+#[cfg(test)]
+#[path = "../../echobook-reader/tests/fixtures/mod.rs"]
+mod fixtures;
 
 #[cfg(test)]
 mod tests {
@@ -736,5 +881,100 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    fn key(ctx: &egui::Context, app: &mut EchoBookUi, key: egui::Key) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 720.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        output.textures_delta.clear();
+    }
+
+    /// Open an EPUB and a comic from disk, move through them with the keyboard, close them, and
+    /// find the positions remembered in the recent items.
+    #[test]
+    fn local_books_open_and_remember_their_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub = dir.path().join("book.epub");
+        let cbz = dir.path().join("comic.cbz");
+        std::fs::write(&epub, crate::fixtures::epub3()).unwrap();
+        std::fs::write(&cbz, crate::fixtures::cbz()).unwrap();
+
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut app = EchoBookUi::new(
+            Platform::Desktop,
+            Entitlements::free(),
+            None,
+            Services::in_memory(echobook_core::meta::Platform::Desktop),
+        );
+        app.open_files(vec![epub.clone()]);
+        assert!(
+            matches!(app.viewer, Some(Viewer::Epub(_))),
+            "{:?}",
+            app.notice
+        );
+        for width in [360.0, 1024.0] {
+            frame(&mut app, &ctx, width);
+        }
+        key(&ctx, &mut app, egui::Key::ArrowRight);
+        frame(&mut app, &ctx, 1024.0);
+        let Some(Viewer::Epub(v)) = &app.viewer else {
+            unreachable!()
+        };
+        assert_eq!(v.position.spine, 1);
+        // The contents page and font size controls draw.
+        key(&ctx, &mut app, egui::Key::T);
+        frame(&mut app, &ctx, 360.0);
+        key(&ctx, &mut app, egui::Key::Escape);
+        key(&ctx, &mut app, egui::Key::Escape);
+        assert!(app.viewer.is_none());
+        let item = app.services.recents.get(&epub).unwrap();
+        assert_eq!(item.title, "The Test Book");
+        assert_eq!(item.author.as_deref(), Some("Ann Author"));
+        assert!(matches!(item.position, Some(Position::Text(l)) if l.spine == 1));
+
+        app.prefs.comic_spread = true;
+        app.open_files(vec![cbz.clone()]);
+        assert!(
+            matches!(app.viewer, Some(Viewer::Comic(_))),
+            "{:?}",
+            app.notice
+        );
+        frame(&mut app, &ctx, 1024.0);
+        // Right to left: ← goes forward, from the cover to pages 2–3.
+        key(&ctx, &mut app, egui::Key::ArrowLeft);
+        frame(&mut app, &ctx, 360.0);
+        key(&ctx, &mut app, egui::Key::Escape);
+        let item = app.services.recents.get(&cbz).unwrap();
+        assert_eq!(item.title, "Tiny");
+        assert_eq!(item.position, Some(Position::Page { page: 1 }));
+        assert!(app.services.recents.prefs().comic_spread);
+
+        // Reopening starts where the reader left off.
+        app.open_files(vec![epub.clone()]);
+        let Some(Viewer::Epub(v)) = &app.viewer else {
+            unreachable!()
+        };
+        assert_eq!(v.position.spine, 1);
+
+        // PDFs say they aren't supported yet rather than failing oddly.
+        app.viewer = None;
+        app.open_files(vec![dir.path().join("x.pdf")]);
+        assert!(app.notice.as_deref().unwrap().contains("PDF"));
+        app.section = Section::Continue;
+        frame(&mut app, &ctx, 360.0);
     }
 }

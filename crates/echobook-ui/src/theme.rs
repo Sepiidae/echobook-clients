@@ -58,6 +58,55 @@ pub fn scheme(dark: bool) -> &'static Scheme {
     if dark { &DARK } else { &LIGHT }
 }
 
+/// Page colours for the reader (light, dark and sepia). Free, like the font size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page {
+    pub background: Color32,
+    pub text: Color32,
+    /// Headings, bold text.
+    pub strong: Color32,
+    pub link: Color32,
+    /// Behind the sentence being read aloud.
+    pub highlight: Color32,
+    pub muted: Color32,
+}
+
+pub const PAGE_LIGHT: Page = Page {
+    background: Color32::from_rgb(0xFF, 0xFB, 0xFE),
+    text: Color32::from_rgb(0x1D, 0x1B, 0x20),
+    strong: Color32::from_rgb(0x00, 0x00, 0x00),
+    link: Color32::from_rgb(0x67, 0x50, 0xA4),
+    highlight: Color32::from_rgb(0xFF, 0xE0, 0x8A),
+    muted: Color32::from_rgb(0x49, 0x45, 0x4F),
+};
+
+pub const PAGE_DARK: Page = Page {
+    background: Color32::from_rgb(0x14, 0x12, 0x18),
+    text: Color32::from_rgb(0xE6, 0xE0, 0xE9),
+    strong: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    link: Color32::from_rgb(0xD0, 0xBC, 0xFF),
+    highlight: Color32::from_rgb(0x4F, 0x37, 0x8B),
+    muted: Color32::from_rgb(0xCA, 0xC4, 0xD0),
+};
+
+pub const PAGE_SEPIA: Page = Page {
+    background: Color32::from_rgb(0xF4, 0xEC, 0xD8),
+    text: Color32::from_rgb(0x3B, 0x2F, 0x20),
+    strong: Color32::from_rgb(0x24, 0x1C, 0x12),
+    link: Color32::from_rgb(0x7A, 0x4A, 0x12),
+    highlight: Color32::from_rgb(0xE8, 0xC8, 0x72),
+    muted: Color32::from_rgb(0x5C, 0x4B, 0x37),
+};
+
+pub fn page(theme: echobook_core::recents::PageTheme) -> &'static Page {
+    use echobook_core::recents::PageTheme;
+    match theme {
+        PageTheme::Light => &PAGE_LIGHT,
+        PageTheme::Dark => &PAGE_DARK,
+        PageTheme::Sepia => &PAGE_SEPIA,
+    }
+}
+
 /// egui visuals for a Material scheme.
 pub fn visuals(dark: bool) -> Visuals {
     let s = scheme(dark);
@@ -161,6 +210,18 @@ mod tests {
             assert!(contrast(s.on_primary, s.primary) >= 4.5);
             assert!(contrast(s.on_primary_container, s.primary_container) >= 4.5);
             assert!(contrast(s.error, s.surface_container) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn reader_pages_meet_wcag_aa() {
+        for p in [&PAGE_LIGHT, &PAGE_DARK, &PAGE_SEPIA] {
+            assert!(contrast(p.text, p.background) >= 7.0);
+            assert!(contrast(p.strong, p.background) >= 7.0);
+            assert!(contrast(p.link, p.background) >= 4.5);
+            assert!(contrast(p.muted, p.background) >= 4.5);
+            assert!(contrast(p.text, p.highlight) >= 4.5);
+            assert!(contrast(p.link, p.highlight) >= 3.0);
         }
     }
 }

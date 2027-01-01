@@ -6,6 +6,7 @@ Material Design 3 UI drawn with [egui](https://github.com/emilk/egui) (MIT/Apach
 | Path | What |
 |---|---|
 | `crates/echobook-core` | Shared core: API client, sign-in and token storage, server compatibility, feature gates (entitlements). Later: offline cache, progress sync |
+| `crates/echobook-reader` | Reading engine: safe zip access, EPUB (spine, contents, chapters as blocks), CBZ comics, text locators. No UI |
 | `crates/echobook-ui` | The egui UI and Material 3 theme shared by desktop and mobile |
 | `apps/desktop` | Windows, macOS and Linux app |
 | `apps/mobile` | Android and iOS app |
