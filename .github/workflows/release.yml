@@ -1,0 +1,83 @@
+name: Release
+
+# Runs when a person pushes a v<version> tag. Builds the desktop app for each platform and the
+# Android library, and attaches them to a GitHub release.
+# Installers (MSI, dmg, deb, rpm), the Velopack update feed and the signed APK/AAB and iOS builds
+# come in milestones M5 to M7. Tag only after asking the maintainer.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: Desktop ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04, exe: echobook }
+          - { name: macos-arm64, os: macos-latest, exe: echobook }
+          - { name: windows-x86_64, os: windows-latest, exe: echobook.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        shell: bash
+        run: |
+          toml=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "${GITHUB_REF_NAME#v}" = "$toml" ] || { echo "::error::tag $GITHUB_REF_NAME != Cargo.toml $toml"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
+      - run: cargo build --release --locked -p echobook-desktop
+      - name: Archive
+        shell: bash
+        run: |
+          mkdir -p out
+          cp target/release/${{ matrix.exe }} LICENSE README.md out/
+          (cd out && 7z a ../echobook-desktop-${GITHUB_REF_NAME}-${{ matrix.name }}.zip . >/dev/null)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.name }}
+          path: echobook-desktop-*.zip
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - run: cargo install --locked cargo-ndk
+      - run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_JAR="$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
+          cargo ndk -t arm64-v8a -P 26 -o jniLibs build --release -p echobook-mobile --lib --locked
+          zip -r echobook-mobile-${GITHUB_REF_NAME}-android-jnilibs.zip jniLibs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: echobook-mobile-*.zip
+
+  release:
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: cd out && sha256sum * > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true
