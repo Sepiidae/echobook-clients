@@ -124,6 +124,11 @@ impl EpubView {
     }
 
     /// Draw the reader. `prefs` may be changed by the controls here.
+    /// Close the contents panel if it's open (the Back button). True if it was.
+    pub fn close_panel(&mut self) -> bool {
+        std::mem::take(&mut self.show_toc)
+    }
+
     pub fn show(&mut self, ui: &mut Ui, prefs: &mut ReaderPrefs) -> Vec<ViewerEvent> {
         let mut events = Vec::new();
         let page = *theme::page(prefs.theme);
@@ -180,26 +185,45 @@ impl EpubView {
                 ui.horizontal(|ui| {
                     let n = self.book.spine.len();
                     let p = self.position.spine;
-                    if ui
-                        .add_enabled(p > 0, egui::Button::new("◀ Previous"))
-                        .on_hover_text("Previous chapter (←)")
-                        .clicked()
-                    {
+                    // A phone has room for arrows only; the buttons keep their names for screen
+                    // readers.
+                    let narrow = ui.available_width() < 480.0;
+                    let chapter_button = |ui: &mut Ui, enabled: bool, forward: bool| {
+                        let (short, long, name, hint) = if forward {
+                            ("▶", "Next ▶", "Next chapter", "Next chapter (→)")
+                        } else {
+                            (
+                                "◀",
+                                "◀ Previous",
+                                "Previous chapter",
+                                "Previous chapter (←)",
+                            )
+                        };
+                        let r = ui
+                            .add_enabled(
+                                enabled,
+                                egui::Button::new(if narrow { short } else { long }),
+                            )
+                            .on_hover_text(hint);
+                        r.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, enabled, name)
+                        });
+                        r.clicked()
+                    };
+                    if chapter_button(ui, p > 0, false) {
                         self.step_chapter(false);
                     }
                     let progress = self.position.progression(self.chapter.chars);
-                    ui.label(format!(
-                        "Chapter {} of {n} · {:.0}%",
-                        p + 1,
-                        progress * 100.0
-                    ));
-                    if ui
-                        .add_enabled(p + 1 < n, egui::Button::new("Next ▶"))
-                        .on_hover_text("Next chapter (→)")
-                        .clicked()
-                    {
-                        self.step_chapter(true);
-                    }
+                    let text = format!("Chapter {} of {n} · {:.0}%", p + 1, progress * 100.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if chapter_button(ui, p + 1 < n, true) {
+                            self.step_chapter(true);
+                        }
+                        ui.with_layout(
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| ui.add(egui::Label::new(text).truncate()),
+                        );
+                    });
                 });
             });
 

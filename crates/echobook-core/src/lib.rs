@@ -12,6 +12,7 @@ pub mod download;
 pub mod echobook;
 pub mod error;
 pub mod features;
+pub mod import;
 pub mod license;
 pub mod locator;
 pub mod meta;

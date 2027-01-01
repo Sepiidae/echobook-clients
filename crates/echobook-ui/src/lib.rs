@@ -140,6 +140,8 @@ pub struct EchoBookUi {
     flushing: Option<Task<Vec<Flushed>>>,
     last_flush: Option<Instant>,
     bookmarking: Option<Task<echobook_core::Result<Bookmark>>>,
+    /// A background file picker that is open.
+    picking: Option<Task<Vec<PathBuf>>>,
 }
 
 impl EchoBookUi {
@@ -171,6 +173,7 @@ impl EchoBookUi {
             flushing: None,
             last_flush: None,
             bookmarking: None,
+            picking: None,
         }
     }
 
@@ -462,24 +465,7 @@ impl EchoBookUi {
         };
         for event in events {
             match event {
-                ViewerEvent::Close => {
-                    // A server audiobook: end its play session with the last position.
-                    self.end_remote();
-                    // Save where the narration was, then stop it with the book.
-                    if let Some(a) = &self.audio
-                        && matches!(self.viewer, Some(Viewer::Epub(_)))
-                    {
-                        let pos = a.position();
-                        let _ = self
-                            .services
-                            .recents
-                            .update(&path, |i| i.audio_position = Some(pos));
-                    }
-                    self.audio = None;
-                    self.read_along = None;
-                    self.viewer = None;
-                    self.section = Section::Continue;
-                }
+                ViewerEvent::Close => self.close_viewer(&path),
                 // Narration under an EPUB is saved apart from the reading position.
                 ViewerEvent::Moved(Position::Audio(a))
                     if matches!(self.viewer, Some(Viewer::Epub(_))) =>
@@ -508,6 +494,68 @@ impl EchoBookUi {
         if let Err(e) = self.services.recents.set_prefs(self.prefs) {
             self.notice = Some(format!("Couldn't save the reader settings: {e}"));
         }
+    }
+
+    /// Open the background file picker; the files open when it returns (see `poll`).
+    fn start_pick(&mut self, ctx: &egui::Context) {
+        if let Some(FilePicker::Background(pick)) = self.services.pick_files.clone() {
+            let ctx = ctx.clone();
+            self.picking = Some(Task::spawn(move || ctx.request_repaint(), move || pick()));
+        }
+    }
+
+    fn close_viewer(&mut self, path: &std::path::Path) {
+        // A server audiobook: end its play session with the last position.
+        self.end_remote();
+        // Save where the narration was, then stop it with the book.
+        if let Some(a) = &self.audio
+            && matches!(self.viewer, Some(Viewer::Epub(_)))
+        {
+            let pos = a.position();
+            let _ = self
+                .services
+                .recents
+                .update(path, |i| i.audio_position = Some(pos));
+        }
+        self.audio = None;
+        self.read_along = None;
+        self.viewer = None;
+        self.section = Section::Continue;
+    }
+
+    /// The system Back button (Android): close what is on top. False on the top screen, where
+    /// the app should go to the background instead.
+    pub fn back(&mut self) -> bool {
+        if let Some(viewer) = &mut self.viewer {
+            let (closed_panel, path) = match viewer {
+                Viewer::Epub(v) => (v.close_panel(), v.path.clone()),
+                Viewer::Comic(v) => (false, v.path.clone()),
+                Viewer::Audio => match &mut self.audio {
+                    Some(a) => (a.close_panel(), a.key.clone()),
+                    None => (false, PathBuf::new()),
+                },
+            };
+            if !closed_panel {
+                self.close_viewer(&path);
+            }
+            return true;
+        }
+        if self.settings_page != SettingsPage::Main {
+            self.settings_page = SettingsPage::Main;
+            return true;
+        }
+        if self.section != Section::Library {
+            self.section = Section::Library;
+            self.notice = None;
+            return true;
+        }
+        if let Some(c) = &mut self.connected
+            && c.open.is_some()
+        {
+            c.open = None;
+            return true;
+        }
+        false
     }
 
     /// Open the saved active account, if there is one; otherwise ask for a server.
@@ -560,6 +608,14 @@ impl EchoBookUi {
                 a.notice = Some(text);
             } else {
                 self.notice = Some(text);
+            }
+        }
+        if let Some(task) = &mut self.picking
+            && let Some(paths) = task.poll()
+        {
+            self.picking = None;
+            if !paths.is_empty() {
+                self.open_files(paths);
             }
         }
         if let Some(task) = &mut self.signing_out
@@ -662,8 +718,13 @@ impl EchoBookUi {
         theme::install(ctx);
     }
 
-    /// Draw one frame.
+    /// Draw one frame, inside the safe area (clear of a phone's status bar, navigation bar,
+    /// display cutout and keyboard, as the platform reports them in `RawInput::safe_area_insets`).
     pub fn show(&mut self, ui: &mut Ui) {
+        in_safe_area(ui, |ui| self.show_inner(ui));
+    }
+
+    fn show_inner(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
         if self.viewer.is_some() {
             self.show_viewer(ui);
@@ -713,11 +774,14 @@ impl EchoBookUi {
                         .inner_margin(egui::Margin::symmetric(8, 16)),
                 )
                 .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        for section in Section::ALL {
-                            self.nav_item(ui, section);
-                            ui.add_space(8.0);
-                        }
+                    // Scrolls on a short screen (a phone in landscape).
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            for section in Section::ALL {
+                                self.nav_item(ui, section);
+                                ui.add_space(8.0);
+                            }
+                        });
                     });
                 });
         }
@@ -730,16 +794,20 @@ impl EchoBookUi {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(720.0);
+                    // set_max_width sets the width: cap it at the screen, or a phone scrolls sideways.
+                    ui.set_max_width(ui.available_width().min(720.0));
                     match self.section {
                         Section::Library => self.library(ui),
-                        Section::Continue => match library::show(ui, &self.services) {
-                            Some(library::LibraryAction::Open(paths)) => self.open_files(paths),
-                            Some(library::LibraryAction::Remove(path)) => {
-                                let _ = self.services.recents.remove(&path);
+                        Section::Continue => {
+                            match library::show(ui, &self.services, self.picking.is_some()) {
+                                Some(library::LibraryAction::Open(paths)) => self.open_files(paths),
+                                Some(library::LibraryAction::Pick) => self.start_pick(ui.ctx()),
+                                Some(library::LibraryAction::Remove(path)) => {
+                                    let _ = self.services.recents.remove(&path);
+                                }
+                                None => {}
                             }
-                            None => {}
-                        },
+                        }
                         Section::Downloads => self.downloads(ui),
                         Section::Settings => self.settings(ui),
                     }
@@ -1263,7 +1331,7 @@ impl EchoBookUi {
                         })
                         .unwrap_or_else(|| c.saved.username.clone());
                     ui.label(format!("Signed in as {name}"));
-                    ui.label(RichText::new(&c.saved.server).weak());
+                    url_label(ui, RichText::new(&c.saved.server).weak());
                     if let Some(status) = c.status.ready() {
                         ui.label(
                             RichText::new(format!(
@@ -1310,7 +1378,7 @@ impl EchoBookUi {
                 ui.label(RichText::new("Other accounts").strong());
                 for (i, label) in others {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(&label);
+                        url_label(ui, RichText::new(&label));
                         let b = ui
                             .button("Switch")
                             .on_hover_text(format!("Switch to {label}"));
@@ -1456,6 +1524,22 @@ pub fn filled_button(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 /// Material card: a filled surface-container box with rounded corners.
+/// Run `add` in a `Ui` limited to the safe area. egui's root `Ui` covers the whole screen,
+/// including what is under the system bars.
+pub fn in_safe_area<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let rect = ui.ctx().content_rect();
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), add)
+        .inner
+}
+
+/// A server address or account label. A long URL has no spaces to wrap at, and would widen the
+/// whole column past the edge of a phone screen, so it is cut short with "…" (hover for all).
+pub fn url_label(ui: &mut Ui, text: RichText) -> egui::Response {
+    let full = text.text().to_owned();
+    ui.add(egui::Label::new(text).truncate())
+        .on_hover_text(full)
+}
+
 pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let s = theme::scheme(ui.visuals().dark_mode);
     egui::Frame::new()
@@ -1952,6 +2036,123 @@ mod tests {
     }
 
     /// A mono 16-bit WAV of a quiet tone.
+    /// The screens stay clear of the system bars the platform reports.
+    #[test]
+    fn screens_stay_inside_the_safe_area() {
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut app = EchoBookUi::new(
+            Platform::Mobile,
+            Entitlements::free(),
+            None,
+            Services::in_memory(echobook_core::meta::Platform::Mobile),
+        );
+        let insets = egui::epaint::MarginF32 {
+            left: 10.0,
+            top: 30.0,
+            right: 20.0,
+            bottom: 48.0,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let safe = egui::Rect::from_min_max(
+            egui::pos2(insets.left, insets.top),
+            egui::pos2(screen.max.x - insets.right, screen.max.y - insets.bottom),
+        );
+        for section in Section::ALL {
+            app.section = section;
+            let mut used = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    safe_area_insets: Some(egui::SafeAreaInsets(insets)),
+                    ..Default::default()
+                },
+                |ui| {
+                    used = in_safe_area(ui, |ui| {
+                        app.show_inner(ui);
+                        ui.min_rect()
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                safe.expand(0.5).contains_rect(used),
+                "{section:?}: drew over {used:?}, outside {safe:?}"
+            );
+            assert!(used.min.y >= insets.top, "{section:?}");
+        }
+    }
+
+    /// The Android Back button closes the contents panel, then the book, then goes back to the
+    /// first section, and only then says there's nothing left (the app goes to the background).
+    #[test]
+    fn back_button_walks_back_to_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub = dir.path().join("book.epub");
+        std::fs::write(&epub, crate::fixtures::epub3()).unwrap();
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut app = EchoBookUi::new(
+            Platform::Mobile,
+            Entitlements::free(),
+            None,
+            Services::in_memory(echobook_core::meta::Platform::Mobile),
+        );
+        app.open_files(vec![epub.clone()]);
+        frame(&mut app, &ctx, 360.0);
+        key(&ctx, &mut app, egui::Key::ArrowRight);
+        key(&ctx, &mut app, egui::Key::T);
+        frame(&mut app, &ctx, 360.0);
+
+        assert!(app.back(), "closes the contents");
+        assert!(matches!(app.viewer, Some(Viewer::Epub(_))));
+        assert!(app.back(), "closes the book");
+        assert!(app.viewer.is_none());
+        assert_eq!(app.section, Section::Continue);
+        let item = app.services.recents.get(&epub).unwrap();
+        assert!(matches!(item.position, Some(Position::Text(l)) if l.spine == 1));
+
+        app.section = Section::Settings;
+        app.settings_page = SettingsPage::Sessions;
+        assert!(app.back());
+        assert_eq!(app.settings_page, SettingsPage::Main);
+        assert!(app.back());
+        assert_eq!(app.section, Section::Library);
+        assert!(!app.back(), "the top screen: leave the app");
+    }
+
+    /// A background picker (Android's) runs off the UI thread; the files open when it returns.
+    #[test]
+    fn a_background_picker_opens_what_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("comic.cbz");
+        std::fs::write(&cbz, crate::fixtures::cbz()).unwrap();
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut services = Services::in_memory(echobook_core::meta::Platform::Mobile);
+        let picked = cbz.clone();
+        let ui_thread = std::thread::current().id();
+        services.pick_files = Some(FilePicker::Background(std::sync::Arc::new(move || {
+            assert_ne!(
+                std::thread::current().id(),
+                ui_thread,
+                "not on the UI thread"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            vec![picked.clone()]
+        })));
+        let mut app = EchoBookUi::new(Platform::Mobile, Entitlements::free(), None, services);
+        app.section = Section::Continue;
+        frame(&mut app, &ctx, 360.0);
+        app.start_pick(&ctx);
+        frame(&mut app, &ctx, 360.0);
+        assert!(app.picking.is_some(), "the picker is open");
+        frames_until(&mut app, &ctx, |a| {
+            matches!(a.viewer, Some(Viewer::Comic(_)))
+        });
+        assert!(app.picking.is_none());
+    }
+
     fn wav(path: &std::path::Path, secs: u32) {
         let rate = 8_000u32;
         let n = rate * secs;

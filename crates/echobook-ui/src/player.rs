@@ -57,6 +57,11 @@ impl AudioSession {
         })
     }
 
+    /// Close the chapter list if it's open (the Back button). True if it was.
+    pub fn close_panel(&mut self) -> bool {
+        std::mem::take(&mut self.show_chapters)
+    }
+
     pub fn status(&self) -> Status {
         self.player.status()
     }
@@ -262,7 +267,7 @@ impl AudioSession {
         let status = self.status();
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.set_max_width(640.0);
+                ui.set_max_width(ui.available_width().min(640.0));
                 if icon_button(ui, "⬅", "Close the audiobook").clicked() {
                     events.push(ViewerEvent::Close);
                 }

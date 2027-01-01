@@ -5,6 +5,7 @@
 //! - [`engine::Engine`] is the state machine. It is driven by whoever pulls audio from it, so tests
 //!   run it without a sound card.
 //! - [`output::Player`] ties an engine to an [`output::AudioOutput`] (cpal by default).
+//! - [`remote`] applies commands from a media notification, headset or the system's audio focus.
 
 pub mod book;
 #[cfg(feature = "cpal")]
@@ -14,6 +15,7 @@ pub mod engine;
 pub mod error;
 pub mod mp4;
 pub mod output;
+pub mod remote;
 pub mod source;
 
 pub use book::{AudioBook, Chapter, Track};

@@ -6,10 +6,12 @@ use echobook_core::locator::Position;
 use echobook_core::recents::{ItemKind, RecentItem};
 use egui::{Key, Modifiers, RichText, Ui};
 
-use crate::{Services, card, empty_state, filled_button};
+use crate::{FilePicker, Services, card, empty_state, filled_button};
 
 pub(crate) enum LibraryAction {
     Open(Vec<PathBuf>),
+    /// Start a background file picker.
+    Pick,
     Remove(PathBuf),
 }
 
@@ -44,17 +46,30 @@ pub fn clock(ms: u64) -> String {
 }
 
 /// The "Continue" section: an open-file button (where there's a file dialog) and recent items.
-pub(crate) fn show(ui: &mut Ui, services: &Services) -> Option<LibraryAction> {
+/// `picking`: a background picker is open.
+pub(crate) fn show(ui: &mut Ui, services: &Services, picking: bool) -> Option<LibraryAction> {
     let mut action = None;
     ui.heading("Continue");
-    if let Some(pick) = &services.pick_files {
+    if let Some(picker) = &services.pick_files {
         let shortcut = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
-        let button = filled_button(ui, "Open a file…")
-            .on_hover_text("Open an EPUB, comic (CBZ) or audiobook from this device (Ctrl+O)");
-        if button.clicked() || shortcut {
-            let paths = pick();
-            if !paths.is_empty() {
-                action = Some(LibraryAction::Open(paths));
+        if picking {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Opening…");
+            });
+        } else {
+            let button = filled_button(ui, "Open a file…")
+                .on_hover_text("Open an EPUB, comic (CBZ) or audiobook from this device (Ctrl+O)");
+            if button.clicked() || shortcut {
+                match picker {
+                    FilePicker::Blocking(pick) => {
+                        let paths = pick();
+                        if !paths.is_empty() {
+                            action = Some(LibraryAction::Open(paths));
+                        }
+                    }
+                    FilePicker::Background(_) => action = Some(LibraryAction::Pick),
+                }
             }
         }
     }

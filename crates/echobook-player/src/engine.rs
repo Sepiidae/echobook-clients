@@ -67,6 +67,8 @@ pub struct Engine {
     pending_at: usize,
     scratch: Vec<f32>,
     sleep_left_ms: Option<f64>,
+    /// Gain applied to what is heard (1.0, or lower while another app's sound ducks us).
+    volume: f32,
     /// Set when the sleep timer paused playback; the UI clears it.
     pub slept: bool,
     error: Option<String>,
@@ -91,6 +93,7 @@ impl Engine {
             pending_at: 0,
             scratch: Vec::new(),
             sleep_left_ms: None,
+            volume: 1.0,
             slept: false,
             error: None,
         }
@@ -165,6 +168,15 @@ impl Engine {
 
     pub fn speed(&self) -> f32 {
         self.speed
+    }
+
+    /// Gain for what is heard, 0.0–1.0 (lowered while a navigation prompt speaks, say).
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
     }
 
     /// Start (or with `None`, cancel) the basic sleep timer: pause after this much playing time.
@@ -339,6 +351,11 @@ impl Engine {
             written += n;
         }
         out[written..].fill(0.0);
+        if self.volume < 1.0 {
+            for x in &mut out[..written] {
+                *x *= self.volume;
+            }
+        }
 
         if let Some(left) = &mut self.sleep_left_ms {
             *left -= frames as f64 * 1000.0 / f64::from(self.out_rate);

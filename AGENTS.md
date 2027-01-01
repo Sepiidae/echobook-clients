@@ -27,6 +27,9 @@ Never put secrets, tokens, personal data or anyone's library contents in issues,
 - Android: `cargo ndk -t arm64-v8a -P 26 rustc -p echobook-mobile --lib --crate-type cdylib`
   (set `ANDROID_HOME` and `ANDROID_NDK_HOME`). The library is an eframe NativeActivity with
   `android_main`; keep `crate-type = ["lib"]` in `Cargo.toml` so desktop tests still link.
+  The APK: `packaging/android/build-apk.sh --debug` (no Gradle; the README's "Android app" section
+  explains the Java shim in `packaging/android/java`). Keep Android logic that isn't JNI in the
+  shared crates or `apps/mobile/src/ime.rs`, where it can be tested without a device.
 
 ## Rules
 

@@ -13,13 +13,19 @@ crate-type = ["lib"]
 
 [dependencies]
 echobook-core.workspace = true
+echobook-player.workspace = true
 echobook-ui.workspace = true
 egui.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { workspace = true, features = ["wayland", "x11"] }
 
-# Android: NativeActivity (no Java code), as in RustyAmp.
+# Android: NativeActivity, plus a small Java shim (packaging/android/java) reached through JNI.
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { workspace = true, features = ["android-native-activity"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = { version = "0.15", default-features = false }
+jni = "0.21"
+libc = "0.2"
+log = "0.4"
+ndk-context = "0.1"
