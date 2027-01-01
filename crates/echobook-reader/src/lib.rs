@@ -16,6 +16,7 @@ pub mod dom;
 pub mod epub;
 pub mod error;
 pub mod picture;
+pub mod sync;
 
 pub use cbz::Comic;
 pub use content::{Block, BlockKind, Chapter, Link, Span, Style};

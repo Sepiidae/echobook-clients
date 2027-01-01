@@ -41,6 +41,11 @@ pub fn xhtml(title: &str, body: &str) -> String {
 /// An EPUB 3 with a navigation document, two chapters, an image and a Media Overlay for
 /// chapter 1.
 pub fn epub3() -> Vec<u8> {
+    epub3_with(&[])
+}
+
+/// [`epub3`] with extra entries (the narration audio, say).
+pub fn epub3_with(extra: &[(&str, &[u8])]) -> Vec<u8> {
     let opf = r#"<?xml version="1.0"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -88,16 +93,19 @@ pub fn epub3() -> Vec<u8> {
     <seq><par id="p4"><text src="../text/ch1.xhtml#s3"/><audio src="../audio/ch1.mp3" clipBegin="0:00:07.5" clipEnd="0:00:10"/></par></seq>
   </seq></body>
 </smil>"#;
-    zip(&[
+    let png = png_1x1();
+    let mut entries: Vec<(&str, &[u8])> = vec![
         ("mimetype", b"application/epub+zip"),
         ("META-INF/container.xml", CONTAINER.as_bytes()),
         ("OEBPS/content.opf", opf.as_bytes()),
         ("OEBPS/nav.xhtml", nav.as_bytes()),
         ("OEBPS/text/ch1.xhtml", ch1.as_bytes()),
         ("OEBPS/text/ch2.xhtml", ch2.as_bytes()),
-        ("OEBPS/images/dot.png", &png_1x1()),
+        ("OEBPS/images/dot.png", &png),
         ("OEBPS/smil/ch1.smil", smil.as_bytes()),
-    ])
+    ];
+    entries.extend_from_slice(extra);
+    zip(&entries)
 }
 
 /// An EPUB 2 with only an NCX table of contents.

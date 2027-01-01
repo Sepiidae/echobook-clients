@@ -90,6 +90,8 @@ pub struct Chapter {
     pub chars: usize,
     /// Element `id` → character offset, for links and Media Overlays.
     pub ids: HashMap<String, usize>,
+    /// Element `id` → character offset where its text ends.
+    pub id_ends: HashMap<String, usize>,
 }
 
 impl Chapter {
@@ -105,6 +107,13 @@ impl Chapter {
     /// The character offset of an element id, if the chapter has it.
     pub fn offset_of(&self, id: &str) -> Option<usize> {
         self.ids.get(id).copied()
+    }
+
+    /// The characters an element's text covers, start to end.
+    pub fn range_of(&self, id: &str) -> Option<(usize, usize)> {
+        let start = self.offset_of(id)?;
+        let end = self.id_ends.get(id).copied().unwrap_or(start).max(start);
+        Some((start, end))
     }
 
     /// The plain text between two character offsets.
@@ -170,6 +179,9 @@ struct Builder<'a> {
     block_chars: usize,
     /// Ids seen in the current block, with their offsets inside it.
     pending_ids: Vec<(String, usize)>,
+    id_ends: HashMap<String, usize>,
+    /// Ids that ended inside the current block, with their end offsets inside it.
+    pending_ends: Vec<(String, usize)>,
     /// The current block needs a space before more text.
     space: bool,
 }
@@ -195,6 +207,8 @@ pub fn chapter_from_xhtml(root: &Element, href: &str) -> Chapter {
         spans: Vec::new(),
         block_chars: 0,
         pending_ids: Vec::new(),
+        id_ends: HashMap::new(),
+        pending_ends: Vec::new(),
         space: false,
     };
     let body = root.find("body").unwrap_or(root);
@@ -209,6 +223,9 @@ pub fn chapter_from_xhtml(root: &Element, href: &str) -> Chapter {
     // Ids at the very end point at the end of the text.
     for (id, _) in std::mem::take(&mut b.pending_ids) {
         b.ids.entry(id).or_insert(b.chars);
+    }
+    for (id, _) in std::mem::take(&mut b.pending_ends) {
+        b.id_ends.entry(id).or_insert(b.chars);
     }
     let title = root
         .find("title")
@@ -227,6 +244,7 @@ pub fn chapter_from_xhtml(root: &Element, href: &str) -> Chapter {
         text: b.text,
         chars: b.chars,
         ids: b.ids,
+        id_ends: b.id_ends,
     }
 }
 
@@ -308,6 +326,13 @@ impl Builder<'_> {
         if is_block {
             self.flush(&inner.kind);
         }
+        if let Some(id) = e.attr("id") {
+            if self.block_chars > 0 {
+                self.pending_ends.push((id.to_string(), self.block_chars));
+            } else {
+                self.id_ends.entry(id.to_string()).or_insert(self.chars);
+            }
+        }
     }
 
     fn link(&self, href: &str) -> Option<Link> {
@@ -375,6 +400,9 @@ impl Builder<'_> {
             for p in &mut self.pending_ids {
                 p.1 = 0;
             }
+            for (id, _) in std::mem::take(&mut self.pending_ends) {
+                self.id_ends.entry(id).or_insert(self.chars);
+            }
             return;
         }
         let spans = std::mem::take(&mut self.spans);
@@ -390,6 +418,9 @@ impl Builder<'_> {
         let start = self.chars;
         for (id, local) in std::mem::take(&mut self.pending_ids) {
             self.ids.entry(id).or_insert(start + local.min(len));
+        }
+        for (id, local) in std::mem::take(&mut self.pending_ends) {
+            self.id_ends.entry(id).or_insert(start + local.min(len));
         }
         for s in &spans {
             self.text.push_str(&s.text);
@@ -458,6 +489,8 @@ mod tests {
             }
         );
         assert_eq!(c.offset_of("top"), Some(0));
+        assert_eq!(c.range_of("top"), Some((0, 11)));
+        assert_eq!(c.range_of("p1"), Some((13, 44)));
         assert_eq!(c.offset_of("p1"), Some(13));
         assert_eq!(c.block_at(0), Some(0));
         assert_eq!(c.block_at(14), Some(1));
