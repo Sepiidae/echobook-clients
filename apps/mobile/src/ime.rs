@@ -32,17 +32,91 @@ pub fn to_events(message: &str) -> Vec<Event> {
     }
 }
 
-/// Whether a text field wants the keyboard this frame: None if not, else whether it's for a
-/// password. Call it at the end of the frame.
+/// Decides, frame by frame, whether the on-screen keyboard should be up.
 ///
-/// It also takes egui's text-input request out of the frame's output, so eframe never sees it.
-/// The Java shim alone shows and hides the keyboard: if eframe saw the request too, it would ask
-/// Android for a keyboard on NativeActivity's own view, which isn't a text editor. Android shows
-/// that keyboard, hides it again at once, and the two requests race, so the keyboard opens,
-/// closes and flashes when a field is tapped.
-pub fn take_keyboard_request(ctx: &egui::Context) -> Option<bool> {
-    ctx.output_mut(|o| o.ime.take())
-        .map(|i| i.purpose == egui::IMEPurpose::Password)
+/// The keyboard stays up while the text field that asked for it keeps egui's focus, even on
+/// frames where egui doesn't ask again. egui only asks while the field is inside its clip rect,
+/// and when the keyboard comes up the visible area shrinks: for a frame, until the field is
+/// scrolled back into view, the field is clipped and egui doesn't ask. Hiding the keyboard then
+/// gave the visible area back, the field asked again, and the keyboard opened and closed in a
+/// loop.
+#[derive(Default)]
+pub struct Keyboard {
+    /// The focused widget the keyboard is for, and whether it's a password field.
+    owner: Option<(Option<egui::Id>, bool)>,
+    /// When no field asked for the keyboard any more: it's hidden a moment later, so moving
+    /// from one field to the next (egui has no focused widget for a frame) doesn't close it.
+    lost_at: Option<f64>,
+    /// The keyboard has been on screen since `owner` asked for it.
+    seen: bool,
+    /// The keyboard's height still belongs to a keyboard the app just hid.
+    stale: bool,
+}
+
+/// How long the keyboard stays up after no field wants it, in seconds.
+const GRACE: f64 = 0.2;
+
+impl Keyboard {
+    /// Whether the keyboard should be up: None if not, else whether it's for a password. Call it
+    /// at the end of the frame with the keyboard's current height (`inset`, in any unit).
+    ///
+    /// It takes egui's text-input request out of the frame's output, so eframe never sees it.
+    /// The Java shim alone shows and hides the keyboard: if eframe saw the request too, it would
+    /// ask Android for a keyboard on NativeActivity's own view, which isn't a text editor. Android
+    /// shows that keyboard, hides it again at once, and the two requests race.
+    ///
+    /// If the keyboard goes away while the field still has focus, the user closed it (Back, or
+    /// the keyboard's own button): the field gives up focus, so tapping it again asks again.
+    pub fn update(&mut self, ctx: &egui::Context, inset: f32) -> Option<bool> {
+        let request = ctx.output_mut(|o| o.ime.take());
+        let focused = ctx.memory(|m| m.focused());
+        let now = ctx.input(|i| i.time);
+        match request {
+            Some(r) => {
+                let owner = (focused, r.purpose == egui::IMEPurpose::Password);
+                if self.owner.is_none() {
+                    self.stale = inset > 0.0;
+                }
+                if self.owner != Some(owner) {
+                    self.seen = false;
+                }
+                self.owner = Some(owner);
+                self.lost_at = None;
+            }
+            // The same field still has focus: it's only clipped this frame.
+            None if focused.is_some() && self.owner.is_some_and(|(id, _)| id == focused) => {
+                self.lost_at = None;
+            }
+            None if self.owner.is_some() => {
+                let since = *self.lost_at.get_or_insert(now);
+                if now - since >= GRACE {
+                    self.owner = None;
+                    self.lost_at = None;
+                } else {
+                    let left = GRACE - (now - since);
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+                }
+            }
+            None => {}
+        }
+        if let (Some((id, _)), None) = (self.owner, self.lost_at) {
+            if inset > 0.0 {
+                self.seen |= !self.stale;
+            } else if self.seen {
+                if let Some(id) = id {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+                self.owner = None;
+            } else {
+                self.stale = false;
+            }
+        }
+        if self.owner.is_none() {
+            self.seen = false;
+            self.stale = false;
+        }
+        self.owner.map(|(_, password)| password)
+    }
 }
 
 fn press(key: Key) -> [Event; 2] {
@@ -59,33 +133,239 @@ fn press(key: Key) -> [Event; 2] {
 mod tests {
     use super::*;
 
-    /// A focused field asks for the keyboard (a password keyboard for a password field), and
-    /// the request doesn't reach eframe, which would fight the shim over the keyboard.
-    #[test]
-    fn a_focused_field_asks_the_shim_not_eframe_for_the_keyboard() {
-        let ctx = egui::Context::default();
-        let mut text = String::new();
-        for (password, focus) in [(false, true), (true, true), (false, false)] {
-            let mut asked = None;
-            for _ in 0..2 {
-                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut text)
-                            .id_salt("field")
-                            .password(password),
-                    );
-                    if focus {
-                        r.request_focus();
-                    } else {
-                        r.surrender_focus();
-                    }
-                    asked = take_keyboard_request(ui.ctx());
-                });
-                out.textures_delta.clear();
-                assert!(out.platform_output.ime.is_none(), "eframe saw the request");
+    /// A phone screen: a scrolling column with an address field and a password field below
+    /// the fold of a short screen, as on the Add-server screen. Frames are 1/30 s apart.
+    struct Phone {
+        ctx: egui::Context,
+        keyboard: Keyboard,
+        text: [String; 2],
+        time: f64,
+    }
+
+    const ADDRESS: usize = 0;
+    const PASSWORD: usize = 1;
+
+    #[derive(Default, Clone, Copy)]
+    struct Frame {
+        /// The on-screen keyboard's height, in points.
+        keyboard: f32,
+        /// A field gains (true) or gives up (false) focus.
+        focus: Option<(usize, bool)>,
+        enter: bool,
+    }
+
+    /// What one frame did: the keyboard decision, whether egui itself asked for text input and
+    /// whether a field has focus at the end.
+    struct Shown {
+        keyboard: Option<bool>,
+        egui_asked: bool,
+        focused: bool,
+    }
+
+    impl Phone {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                keyboard: Keyboard::default(),
+                text: Default::default(),
+                time: 0.0,
             }
-            assert_eq!(asked, focus.then_some(password));
         }
+
+        fn frame(&mut self, f: Frame) -> Shown {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(390.0, 850.0));
+            self.time += 1.0 / 30.0;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(self.time),
+                safe_area_insets: Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
+                    bottom: f.keyboard,
+                    ..Default::default()
+                })),
+                events: if f.enter {
+                    press(Key::Enter).to_vec()
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let (mut egui_asked, mut keyboard, mut focused) = (false, None, false);
+            let texts = &mut self.text;
+            let state = &mut self.keyboard;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                echobook_ui::in_safe_area(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(500.0);
+                        for (i, text) in texts.iter_mut().enumerate() {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(text)
+                                    .id_salt(("field", i))
+                                    .password(i == PASSWORD),
+                            );
+                            match f.focus {
+                                Some((n, true)) if n == i => r.request_focus(),
+                                Some((n, false)) if n == i => r.surrender_focus(),
+                                _ => {}
+                            }
+                            if r.has_focus() && !ui.clip_rect().contains_rect(r.rect) {
+                                // What the real screen does (account::keep_in_view), a frame
+                                // late.
+                                r.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
+                        ui.add_space(600.0);
+                    });
+                });
+                egui_asked = ui.ctx().output(|o| o.ime.is_some());
+                keyboard = state.update(ui.ctx(), f.keyboard);
+                focused = ui.ctx().memory(|m| m.focused()).is_some();
+            });
+            out.textures_delta.clear();
+            assert!(out.platform_output.ime.is_none(), "eframe saw the request");
+            Shown {
+                keyboard,
+                egui_asked,
+                focused,
+            }
+        }
+
+        /// Tap a field (egui's focus takes effect on the next frame).
+        fn tap(&mut self, field: usize, keyboard: f32) -> Shown {
+            self.frame(Frame {
+                keyboard,
+                focus: Some((field, true)),
+                ..Default::default()
+            });
+            self.frame(Frame {
+                keyboard,
+                ..Default::default()
+            })
+        }
+
+        /// Run frames until the keyboard decision is `want` (at most a second); every decision
+        /// on the way.
+        fn until(&mut self, f: Frame, want: Option<bool>) -> Vec<Option<bool>> {
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                seen.push(self.frame(f).keyboard);
+                if seen.last() == Some(&want) {
+                    break;
+                }
+            }
+            seen
+        }
+
+        /// Run a second of frames; what the last one did.
+        fn wait(&mut self, f: Frame) -> Shown {
+            (0..30).map(|_| self.frame(f)).last().unwrap()
+        }
+    }
+
+    const UP: Frame = Frame {
+        keyboard: 380.0,
+        focus: None,
+        enter: false,
+    };
+
+    /// The bug: when the keyboard came up, the visible area shrank and, for a frame, the field
+    /// was clipped, so egui didn't ask for the keyboard and the app hid it. Hiding it gave the
+    /// area back, the field asked again, and the keyboard opened and closed every few frames.
+    #[test]
+    fn the_keyboard_stays_up_while_the_field_is_clipped_for_a_frame() {
+        let mut phone = Phone::new();
+        assert_eq!(phone.tap(ADDRESS, 0.0).keyboard, Some(false));
+        let mut egui_skipped_a_frame = false;
+        for _ in 0..30 {
+            let up = phone.frame(UP);
+            egui_skipped_a_frame |= !up.egui_asked;
+            assert_eq!(up.keyboard, Some(false), "the keyboard was hidden");
+        }
+        assert!(
+            egui_skipped_a_frame,
+            "the test no longer models the bug: egui asked on every frame"
+        );
+    }
+
+    fn keyboard_up(phone: &mut Phone, field: usize) {
+        let password = field == PASSWORD;
+        assert_eq!(phone.tap(field, 0.0).keyboard, Some(password));
+        assert_eq!(phone.wait(UP).keyboard, Some(password));
+    }
+
+    #[test]
+    fn a_password_field_gets_a_password_keyboard() {
+        keyboard_up(&mut Phone::new(), PASSWORD);
+    }
+
+    /// Moving to the next field keeps the keyboard up (egui has no focused field for a frame in
+    /// between) and switches it to a password keyboard.
+    #[test]
+    fn moving_to_the_next_field_keeps_the_keyboard_up() {
+        let mut phone = Phone::new();
+        keyboard_up(&mut phone, ADDRESS);
+        let gap = phone.frame(Frame {
+            focus: Some((ADDRESS, false)),
+            ..UP
+        });
+        assert_eq!(gap.keyboard, Some(false));
+        assert_eq!(phone.frame(UP).keyboard, Some(false), "hid in the gap");
+        let mut seen = vec![phone.tap(PASSWORD, 380.0).keyboard];
+        seen.extend(phone.until(UP, Some(true)));
+        assert!(!seen.contains(&None), "hid between fields: {seen:?}");
+        assert_eq!(seen.last(), Some(&Some(true)));
+        assert_eq!(phone.wait(UP).keyboard, Some(true));
+    }
+
+    #[test]
+    fn the_keyboard_hides_when_focus_leaves_the_field() {
+        let mut phone = Phone::new();
+        keyboard_up(&mut phone, ADDRESS);
+        phone.frame(Frame {
+            focus: Some((ADDRESS, false)),
+            ..UP
+        });
+        let left = phone.wait(UP);
+        assert_eq!(left.keyboard, None);
+        assert!(!left.focused);
+    }
+
+    #[test]
+    fn enter_hides_the_keyboard() {
+        let mut phone = Phone::new();
+        keyboard_up(&mut phone, ADDRESS);
+        phone.frame(Frame { enter: true, ..UP });
+        let done = phone.wait(UP);
+        assert_eq!(done.keyboard, None);
+        assert!(!done.focused);
+    }
+
+    /// Back (or the keyboard's own hide button) closes the keyboard without telling the app: the
+    /// field gives up focus, so a tap on it brings the keyboard back.
+    #[test]
+    fn closing_the_keyboard_unfocuses_the_field() {
+        let mut phone = Phone::new();
+        keyboard_up(&mut phone, ADDRESS);
+        let closed = phone.wait(Frame::default());
+        assert_eq!(closed.keyboard, None);
+        assert!(!closed.focused);
+        assert_eq!(phone.tap(ADDRESS, 0.0).keyboard, Some(false));
+    }
+
+    /// After the keyboard is hidden, its height lingers for a frame or two. Tapping a field
+    /// then isn't mistaken for the user closing the keyboard when that height goes to 0.
+    #[test]
+    fn a_hidden_keyboards_height_is_not_a_close() {
+        let mut phone = Phone::new();
+        keyboard_up(&mut phone, ADDRESS);
+        phone.frame(Frame {
+            focus: Some((ADDRESS, false)),
+            ..UP
+        });
+        assert_eq!(phone.wait(UP).keyboard, None);
+        phone.tap(PASSWORD, 380.0);
+        assert_eq!(phone.until(UP, Some(true)).last(), Some(&Some(true)));
+        assert_eq!(phone.frame(Frame::default()).keyboard, Some(true));
+        assert_eq!(phone.wait(UP).keyboard, Some(true));
     }
 
     /// Type into a real text field and read it back.

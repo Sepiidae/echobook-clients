@@ -25,7 +25,9 @@ struct App {
 #[cfg(target_os = "android")]
 struct Device {
     media: std::sync::Arc<android::MediaBridge>,
-    /// The keyboard: None when hidden, else whether it's for a password.
+    /// When the keyboard should be up, and what the shim was last told (None: hidden, else
+    /// whether it's for a password).
+    ime: ime::Keyboard,
     keyboard: Option<bool>,
     light_bars: Option<bool>,
     insets: [f32; 5],
@@ -78,10 +80,15 @@ impl eframe::App for App {
 impl App {
     fn sync_device(&mut self, ctx: &egui::Context) {
         // egui asks for text input while a text field has focus. Only the shim acts on it.
-        let keyboard = ime::take_keyboard_request(ctx);
+        let keyboard = self.device.ime.update(ctx, self.device.insets[4]);
         if keyboard != self.device.keyboard {
             self.device.keyboard = keyboard;
             android::show_keyboard(keyboard.is_some(), keyboard == Some(true));
+        }
+        if keyboard.is_none() && self.device.insets[4] > 0.0 {
+            // The keyboard is going away. Android doesn't wake egui when it has, so look again
+            // soon, to give its space back to the app.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let light = ctx.theme() == egui::Theme::Light;
         if self.device.light_bars != Some(light) {
@@ -125,6 +132,7 @@ fn run(
                 #[cfg(target_os = "android")]
                 device: Device {
                     media: android::MediaBridge::start(),
+                    ime: ime::Keyboard::default(),
                     keyboard: None,
                     light_bars: None,
                     insets: [0.0; 5],
