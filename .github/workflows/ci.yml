@@ -31,6 +31,8 @@ jobs:
       - name: Linux build dependencies
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
       - run: cargo fmt --all --check
+      - name: Release announcement renders
+        run: python3 packaging/wordpress/announce.py v0.0.0 --product "EchoBook apps" --slug "echobook-apps" --blurb test --dry-run > /dev/null
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
