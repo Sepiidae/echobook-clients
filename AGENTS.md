@@ -33,10 +33,18 @@ Never put secrets, tokens, personal data or anyone's library contents in issues,
   registration. No uploads, metadata edits or admin actions: those belong in `echobook-web`.
 - **Logic lives in `crates/echobook-core`**, shared by desktop and mobile. The apps are thin UI
   shells. Core code must not depend on Slint.
-- **Feature gates live only in `echobook-core::features`.** Check `Entitlements::allows(...)`;
-  never scatter tier checks or hard-code "paid" logic anywhere else. Free features stay free: don't
-  move a feature behind a gate without the maintainer's explicit approval. Gates must never
-  interrupt playback or reading in progress.
+- **Feature gates live only in `echobook-core::features`.** Call `Entitlements::guard(Feature::X)`
+  before a supporter feature starts and show the `Locked` message. Never scatter tier checks
+  anywhere else. Only nice-to-have, top-level features may be gated. Reading, listening, streaming,
+  progress sync, bookmarks, speed, basic sleep timer, single-book offline and read-along are always
+  free. Don't gate anything new without the maintainer's explicit approval. Guards must never
+  interrupt reading or playback in progress.
+- **Licence bits are permanent.** Each `Feature` has a fixed bit in the 128-bit mask that issued keys
+  rely on: never renumber or reuse one, and don't edit the `bits_are_permanent` test except to add
+  a line.
+- **Never commit or ask for the licence signing key.** Only `license::PUBLIC_KEY` belongs in the
+  repository. The `issuer` cargo feature is for `tools/echobook-license` only. The apps must not
+  enable it.
 - **Check compatibility before syncing.** Call `ServerMeta::compatibility` after connecting. If the
   client is too old, stop writing progress and ask the user to update.
 - **Offline first.** Anything the user downloaded must keep working without a network. Progress made

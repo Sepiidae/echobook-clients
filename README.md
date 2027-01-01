@@ -8,6 +8,7 @@ The native [EchoBook](https://github.com/Sepiidae/echobook) apps, written in Rus
 | `crates/echobook-core` | Shared core: API types, server compatibility, feature gates (entitlements). Later: API client, offline cache, progress sync |
 | `apps/desktop` | Windows, macOS and Linux app |
 | `apps/mobile` | Android and iOS app |
+| `tools/echobook-license` | Maintainer tool that issues supporter licence keys |
 
 The apps are **read-only**: browse, read, listen, and download books or whole series for offline
 use. They sync reading and listening progress to the server. Uploads and metadata editing happen in
@@ -29,8 +30,24 @@ cargo ndk -t arm64-v8a -P 26 build -p echobook-mobile --lib
 
 ## Supporting the project
 
-Everything here is MIT licensed. A few client features (such as downloading a whole series
-offline) are unlocked by supporting the project. See `crates/echobook-core/src/features.rs`.
+Everything here is MIT licensed. Reading, listening, streaming, progress sync, single-book offline
+downloads and read-along are free. A few nice-to-have features (whole-series downloads, unlimited
+devices, DLNA casting, themes, stats and others: `cargo run -p echobook-license -- features`) are
+unlocked for [GitHub Sponsors](https://github.com/sponsors/Sepiidae) with a licence key.
+
+A key is an Ed25519 signature over the sponsor's email, a 128-bit feature mask and an expiry date,
+so it only works for the account with that email. The format is in
+`crates/echobook-core/src/license.rs`, and the guards are in `crates/echobook-core/src/features.rs`.
+
+```sh
+# maintainer, once: create the signing key (keep it out of the repo, back it up)
+cargo run -p echobook-license -- keygen --out ~/.config/echobook/license-signing.key
+# paste the printed PUBLIC_KEY into crates/echobook-core/src/license.rs
+
+# per sponsor
+cargo run -p echobook-license -- issue --key ~/.config/echobook/license-signing.key \
+    --email sponsor@example.com --all --days 400
+```
 
 ## License
 
