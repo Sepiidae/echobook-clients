@@ -253,6 +253,11 @@ pub(crate) enum FlowEvent {
 }
 
 impl Flow {
+    /// Adding another server, with an account to go back to: Back (or Cancel) can drop it.
+    pub fn can_cancel(&self) -> bool {
+        matches!(self, Flow::Server(f) if f.can_cancel)
+    }
+
     pub fn add_server(can_cancel: bool) -> Self {
         Flow::Server(ServerForm {
             submit_now: false,
@@ -931,6 +936,17 @@ fn labeled_field(
                 .desired_width(f32::INFINITY),
         )
         .labelled_by(label_response.id);
+    if !field.has_focus() {
+        // The field's fill matches the card it sits on: outline it, as Material does, so
+        // it can be found before it is tapped. (Focused, egui outlines it itself.)
+        let s = crate::theme::scheme(ui.visuals().dark_mode);
+        ui.painter().rect_stroke(
+            field.rect,
+            ui.visuals().widgets.inactive.corner_radius,
+            egui::Stroke::new(1.0, s.outline),
+            egui::StrokeKind::Inside,
+        );
+    }
     keep_in_view(ui, &field);
     field
 }

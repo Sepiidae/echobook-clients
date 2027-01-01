@@ -144,6 +144,11 @@ impl AudioSession {
         let status = self.status();
         let mut e = self.player.engine();
         ui.horizontal(|ui| {
+            // Five buttons with the theme's roomy padding don't fit across a phone.
+            if ui.available_width() < 480.0 {
+                ui.spacing_mut().button_padding.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             if icon_button(ui, "⏮", "Previous chapter (Shift+←)").clicked() {
                 e.previous_chapter();
             }
@@ -400,6 +405,34 @@ pub(crate) mod tests {
             Some(AudioPosition { track: 1, ms: 500 }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn the_transport_fits_a_phone() {
+        let ctx = egui::Context::default();
+        crate::EchoBookUi::setup(&ctx);
+        let mut s = session(&[1_000, 2_000]);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 640.0));
+        let mut row = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                row = ui
+                    .scope(|ui| {
+                        s.transport(ui);
+                        ui.min_rect()
+                    })
+                    .inner;
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            row.right() <= 360.0,
+            "transport is {row:?} on a 360 pt screen"
+        );
     }
 
     #[test]

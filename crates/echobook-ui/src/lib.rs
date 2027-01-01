@@ -33,7 +33,7 @@ use echobook_core::features::{Entitlements, Feature, Locked, SPONSOR_URL};
 use echobook_core::locator::Position;
 use echobook_core::recents::{ItemKind, ReaderPrefs, RecentItem};
 use echobook_core::task::Task;
-use egui::{Align, Button, Color32, Layout, RichText, Ui};
+use egui::{Align, Button, Color32, Layout, RichText, Sense, Ui};
 
 /// Below this width the navigation moves from a side rail to a bottom bar (Material's compact
 /// window class).
@@ -544,6 +544,11 @@ impl EchoBookUi {
             self.settings_page = SettingsPage::Main;
             return true;
         }
+        // Adding another server (it can be cancelled when there is an account to go back to).
+        if self.flow.as_ref().is_some_and(Flow::can_cancel) {
+            self.flow = None;
+            return true;
+        }
         if self.section != Section::Library {
             self.section = Section::Library;
             self.notice = None;
@@ -831,9 +836,24 @@ impl EchoBookUi {
                 Color32::TRANSPARENT
             })
             .min_size(egui::vec2(56.0, 32.0));
-        let response = ui.add(pill).on_hover_text(section.label());
-        ui.label(RichText::new(section.label()).size(12.0).strong());
-        if response.clicked() {
+        let inner = ui.scope(|ui| {
+            let pill = ui.add(pill).on_hover_text(section.label());
+            ui.label(RichText::new(section.label()).size(12.0).strong());
+            pill
+        });
+        // The whole item, label and the space around it included, is the touch target, not
+        // just the small pill.
+        let area =
+            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), inner.response.rect.y_range());
+        let whole = ui.interact(
+            area,
+            ui.scope_id().with(("nav", section.label())),
+            Sense::click(),
+        );
+        whole.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, selected, section.label())
+        });
+        if inner.inner.clicked() || whole.clicked() {
             self.section = section;
             self.settings_page = SettingsPage::Main;
             self.notice = None;
@@ -2083,6 +2103,44 @@ mod tests {
         }
     }
 
+    /// On a phone the whole nav item is the touch target: a tap on the label, beside the
+    /// small icon pill, still switches section.
+    #[test]
+    fn a_tap_anywhere_on_a_nav_item_switches() {
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut app = EchoBookUi::new(
+            Platform::Mobile,
+            Entitlements::free(),
+            None,
+            Services::in_memory(echobook_core::meta::Platform::Mobile),
+        );
+        let (w, h) = (360.0, 720.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        // Settings is the last of four columns; tap its label row, well right of the pill.
+        let at = egui::pos2(w * 7.0 / 8.0 + 36.0, h - 14.0);
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.show(ui));
+            out.textures_delta.clear();
+        };
+        run(vec![]);
+        run(vec![egui::Event::PointerMoved(at)]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![button(true)]);
+        run(vec![button(false)]);
+        assert_eq!(app.section, Section::Settings);
+    }
+
     /// The Android Back button closes the contents panel, then the book, then goes back to the
     /// first section, and only then says there's nothing left (the app goes to the background).
     #[test]
@@ -2111,6 +2169,10 @@ mod tests {
         assert_eq!(app.section, Section::Continue);
         let item = app.services.recents.get(&epub).unwrap();
         assert!(matches!(item.position, Some(Position::Text(l)) if l.spine == 1));
+
+        app.flow = Some(Flow::add_server(true));
+        assert!(app.back(), "cancels adding a server");
+        assert!(app.flow.is_none());
 
         app.section = Section::Settings;
         app.settings_page = SettingsPage::Sessions;
