@@ -41,6 +41,12 @@ pub struct EpubView {
     /// Scroll the highlight into view when it moves.
     pub follow_highlight: bool,
     last_highlight: Option<(usize, usize)>,
+    /// The book has its own narration (EPUB 3 Media Overlays).
+    pub has_overlays: bool,
+    /// Narration is playing along (the app sets this).
+    pub listening: bool,
+    /// The position last reported with [`ViewerEvent::Moved`].
+    reported: TextLocator,
 }
 
 impl EpubView {
@@ -52,6 +58,7 @@ impl EpubView {
             Ok(c) => (c, None),
             Err(e) => (Chapter::default(), Some(e.to_string())),
         };
+        let has_overlays = book.manifest.iter().any(|m| m.media_overlay.is_some());
         Self {
             path,
             book,
@@ -65,6 +72,9 @@ impl EpubView {
             highlight: None,
             follow_highlight: true,
             last_highlight: None,
+            has_overlays,
+            listening: false,
+            reported: start,
         }
     }
 
@@ -116,7 +126,6 @@ impl EpubView {
     /// Draw the reader. `prefs` may be changed by the controls here.
     pub fn show(&mut self, ui: &mut Ui, prefs: &mut ReaderPrefs) -> Vec<ViewerEvent> {
         let mut events = Vec::new();
-        let before = self.position;
         let page = *theme::page(prefs.theme);
         let s = theme::scheme(ui.visuals().dark_mode);
 
@@ -142,6 +151,12 @@ impl EpubView {
                     }
                     if icon_button(ui, "A+", "Larger text (Ctrl +)").clicked() {
                         *prefs = prefs.with_font_scale(prefs.font_scale + 0.1);
+                    }
+                    if self.has_overlays
+                        && !self.listening
+                        && icon_button(ui, "🎧", "Listen along with the book's narration").clicked()
+                    {
+                        events.push(ViewerEvent::ListenAlong);
                     }
                     for (theme, label) in [
                         (PageTheme::Light, "Light"),
@@ -226,7 +241,8 @@ impl EpubView {
             }
         }
 
-        if self.position != before {
+        if self.position != self.reported {
+            self.reported = self.position;
             events.push(ViewerEvent::Moved(Position::Text(self.position)));
         }
         events
