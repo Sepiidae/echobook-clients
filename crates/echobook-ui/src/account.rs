@@ -7,12 +7,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use echobook_core::abs::{self, AudiobookshelfSource};
 use echobook_core::accounts::{Accounts, SavedAccount};
 use echobook_core::echobook::{ClientInfo, EchoBookSource, default_device_name};
 use echobook_core::meta::{Compatibility, Platform as CorePlatform};
+use echobook_core::progress::ProgressQueue;
 use echobook_core::recents::Recents;
 use echobook_core::source::{
     AccountInfo, Challenge, DeviceSession, Library, LibrarySource, ServerStatus, SignInStep,
+    SourceKind,
 };
 use echobook_core::store::{MemoryStore, SecretStore, open_secure_store};
 use echobook_core::task::Task;
@@ -48,6 +51,10 @@ pub struct Services {
     pub pick_files: Option<FilePicker>,
     /// Where audiobooks are played.
     pub audio_output: OutputFactory,
+    /// Where books downloaded from a server are kept (the offline cache).
+    pub cache_dir: std::path::PathBuf,
+    /// Progress not yet sent to a server.
+    pub progress: ProgressQueue,
 }
 
 impl Services {
@@ -60,6 +67,8 @@ impl Services {
             recents: Recents::load(data_dir),
             pick_files: None,
             audio_output: Arc::new(default_output),
+            cache_dir: data_dir.join("cache"),
+            progress: ProgressQueue::load(data_dir),
         }
     }
 
@@ -72,6 +81,8 @@ impl Services {
             recents: Recents::in_memory(),
             pick_files: None,
             audio_output: Arc::new(default_output),
+            cache_dir: std::env::temp_dir().join(format!("echobook-cache-{}", std::process::id())),
+            progress: ProgressQueue::in_memory(),
         }
     }
 }
@@ -125,10 +136,19 @@ pub(crate) enum Flow {
 /// A server that answered, and what it said.
 type Checked = (Arc<dyn LibrarySource>, ServerStatus);
 
+/// Which kind of server the user says they're adding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KindChoice {
+    /// Ask the server (`/status` answers for Audiobookshelf; anything else is EchoBook).
+    Auto,
+    Fixed(SourceKind),
+}
+
 pub(crate) struct ServerForm {
     /// Submit on the next frame, as if the button were pressed (used by tests).
     pub submit_now: bool,
     pub url: String,
+    pub kind: KindChoice,
     check: Option<Task<Result<Checked>>>,
     error: Option<String>,
     /// The server has no administrator yet: its address, to open in a browser.
@@ -144,8 +164,11 @@ pub(crate) struct CredentialsForm {
     status: Option<ServerStatus>,
     pub username: String,
     password: String,
+    /// Sign in with an API key instead (servers that support it).
+    pub use_key: bool,
+    api_key: String,
     device_name: String,
-    task: Option<Task<Result<SignInStep>>>,
+    task: Option<Task<Result<Signed>>>,
     error: Option<String>,
     /// Why we're here, when it isn't the user's choice ("your session has ended").
     note: Option<String>,
@@ -163,6 +186,53 @@ pub(crate) struct CodeForm {
     error: Option<String>,
 }
 
+/// How a sign-in went.
+enum Signed {
+    Step(SignInStep),
+    /// Signed in with an API key, as this user.
+    Key(String),
+}
+
+fn credentials(
+    source: Arc<dyn LibrarySource>,
+    status: Option<ServerStatus>,
+    username: &str,
+    note: Option<String>,
+) -> CredentialsForm {
+    CredentialsForm {
+        submit_now: false,
+        source,
+        status,
+        username: username.to_string(),
+        password: String::new(),
+        use_key: false,
+        api_key: String::new(),
+        device_name: default_device_name(),
+        task: None,
+        error: None,
+        note,
+    }
+}
+
+/// Open `url` as the chosen kind of server (asking it, for [`KindChoice::Auto`]) and check it.
+fn connect(
+    url: &str,
+    choice: KindChoice,
+    client: ClientInfo,
+    store: Arc<dyn SecretStore>,
+) -> Result<Checked> {
+    let kind = match choice {
+        KindChoice::Auto => abs::detect(url, &client)?,
+        KindChoice::Fixed(k) => k,
+    };
+    let source: Arc<dyn LibrarySource> = match kind {
+        SourceKind::EchoBook => Arc::new(EchoBookSource::new(url, client, store)?),
+        SourceKind::Audiobookshelf => Arc::new(AudiobookshelfSource::new(url, client, store)?),
+    };
+    let status = source.check_server()?;
+    Ok((source, status))
+}
+
 /// What a flow screen asks its owner to do.
 pub(crate) enum FlowEvent {
     SignedIn {
@@ -178,6 +248,7 @@ impl Flow {
         Flow::Server(ServerForm {
             submit_now: false,
             url: String::new(),
+            kind: KindChoice::Auto,
             check: None,
             error: None,
             needs_setup: None,
@@ -187,17 +258,8 @@ impl Flow {
 
     /// Sign in again to a known account, whose session has ended.
     pub fn sign_in_again(source: Arc<dyn LibrarySource>, username: &str, note: &str) -> Self {
-        Flow::Credentials(CredentialsForm {
-            submit_now: false,
-            source,
-            status: None,
-            username: username.to_string(),
-            password: String::new(),
-            device_name: default_device_name(),
-            task: None,
-            error: None,
-            note: Some(note.to_string()),
-        })
+        let note = (!note.is_empty()).then(|| note.to_string());
+        Flow::Credentials(credentials(source, None, username, note))
     }
 
     pub fn show(&mut self, ui: &mut Ui, services: &Services) -> Option<FlowEvent> {
@@ -230,7 +292,17 @@ impl ServerForm {
             self.check = None;
             match result {
                 Ok((source, status)) => {
-                    if status.needs_setup {
+                    if let Compatibility::ServerTooOld {
+                        server,
+                        found,
+                        minimum,
+                    } = &status.compatibility
+                    {
+                        self.error = Some(format!(
+                            "{server} version too old: this server runs {found}, and EchoBook \
+                             needs {server} {minimum} or newer. Update {server} to connect."
+                        ));
+                    } else if status.needs_setup {
                         self.needs_setup = Some(source.server_url());
                     } else if status.compatibility == Compatibility::ApiUnsupported {
                         self.error = Some(
@@ -239,17 +311,12 @@ impl ServerForm {
                                 .into(),
                         );
                     } else {
-                        return Some(Step::Go(Flow::Credentials(CredentialsForm {
-                            submit_now: false,
+                        return Some(Step::Go(Flow::Credentials(credentials(
                             source,
-                            status: Some(status),
-                            username: String::new(),
-                            password: String::new(),
-                            device_name: default_device_name(),
-                            task: None,
-                            error: None,
-                            note: None,
-                        })));
+                            Some(status),
+                            "",
+                            None,
+                        ))));
                     }
                 }
                 Err(e) => self.error = Some(e.to_string()),
@@ -258,17 +325,25 @@ impl ServerForm {
 
         ui.heading("Connect to your server");
         ui.label(
-            "Enter the address of your EchoBook server, the same one you use in a web browser.",
+            "Enter the address of your EchoBook or Audiobookshelf server, the same one you use in \
+             a web browser.",
         );
         ui.add_space(8.0);
         let busy = self.check.is_some();
         let mut submit = std::mem::take(&mut self.submit_now);
         card(ui, |ui| {
+            ui.label("Server type");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.kind, KindChoice::Auto, "Detect automatically");
+                for kind in SourceKind::ALL {
+                    ui.selectable_value(&mut self.kind, KindChoice::Fixed(kind), kind.label());
+                }
+            });
             let field = labeled_field(
                 ui,
                 "Server address",
                 &mut self.url,
-                "https://echobook.example.com",
+                "https://books.example.com",
                 false,
             );
             submit |= enter_pressed(ui, &field);
@@ -310,16 +385,9 @@ impl ServerForm {
         if submit && !busy {
             self.error = None;
             self.needs_setup = None;
-            match EchoBookSource::new(&self.url, services.client.clone(), services.store.clone()) {
-                Ok(source) => {
-                    let source: Arc<dyn LibrarySource> = Arc::new(source);
-                    self.check = Some(spawn(ui.ctx(), move || {
-                        let status = source.check_server()?;
-                        Ok((source, status))
-                    }));
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            }
+            let (url, kind) = (self.url.clone(), self.kind);
+            let (client, store) = (services.client.clone(), services.store.clone());
+            self.check = Some(spawn(ui.ctx(), move || connect(&url, kind, client, store)));
         }
         cancel.then_some(Step::Done(FlowEvent::Cancel))
     }
@@ -331,13 +399,27 @@ impl CredentialsForm {
         self.password = password.to_string();
     }
 
+    #[cfg(test)]
+    pub fn set_api_key(&mut self, key: &str) {
+        self.use_key = true;
+        self.api_key = key.to_string();
+    }
+
     fn show(&mut self, ui: &mut Ui) -> Option<Step> {
         if let Some(task) = &mut self.task
             && let Some(result) = task.poll()
         {
             self.task = None;
             match result {
-                Ok(step) => {
+                Ok(Signed::Key(username)) => {
+                    self.api_key.clear();
+                    return Some(Step::Done(FlowEvent::SignedIn {
+                        source: self.source.clone(),
+                        username,
+                        status: self.status.clone(),
+                    }));
+                }
+                Ok(Signed::Step(step)) => {
                     self.password.clear();
                     return Some(match step {
                         SignInStep::SignedIn => Step::Done(FlowEvent::SignedIn {
@@ -364,7 +446,14 @@ impl CredentialsForm {
         }
 
         ui.heading("Sign in");
-        ui.label(RichText::new(self.source.server_url()).weak());
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                self.source.kind().label(),
+                self.source.server_url()
+            ))
+            .weak(),
+        );
         if let Some(status) = &self.status {
             update_banner(ui, &status.compatibility);
         }
@@ -373,11 +462,37 @@ impl CredentialsForm {
         }
         let busy = self.task.is_some();
         let mut submit = std::mem::take(&mut self.submit_now);
+        let key_ok = self.source.supports_api_key();
+        if !key_ok {
+            self.use_key = false;
+        }
+        let user_label = match self.source.kind() {
+            SourceKind::EchoBook => "Username or email",
+            SourceKind::Audiobookshelf => "Username",
+        };
         card(ui, |ui| {
-            let user = labeled_field(ui, "Username or email", &mut self.username, "", false);
-            submit |= enter_pressed(ui, &user);
-            let pass = labeled_field(ui, "Password", &mut self.password, "", true);
-            submit |= enter_pressed(ui, &pass);
+            if key_ok {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.use_key, false, "Password");
+                    ui.selectable_value(&mut self.use_key, true, "API key");
+                });
+            }
+            if self.use_key {
+                ui.label(
+                    RichText::new(
+                        "Make an API key in Audiobookshelf under Settings → API Keys, then paste \
+                         it here.",
+                    )
+                    .weak(),
+                );
+                let key = labeled_field(ui, "API key", &mut self.api_key, "", true);
+                submit |= enter_pressed(ui, &key);
+            } else {
+                let user = labeled_field(ui, user_label, &mut self.username, "", false);
+                submit |= enter_pressed(ui, &user);
+                let pass = labeled_field(ui, "Password", &mut self.password, "", true);
+                submit |= enter_pressed(ui, &pass);
+            }
             ui.collapsing("This device", |ui| {
                 labeled_field(
                     ui,
@@ -404,7 +519,18 @@ impl CredentialsForm {
         let back = ui.button("Use a different server").clicked();
 
         if submit && !busy {
-            if self.username.trim().is_empty() || self.password.is_empty() {
+            if self.use_key {
+                if self.api_key.trim().is_empty() {
+                    self.error = Some("Paste your API key.".into());
+                } else {
+                    self.error = None;
+                    let source = self.source.clone();
+                    let key = Secret::new(self.api_key.trim());
+                    self.task = Some(spawn(ui.ctx(), move || {
+                        source.sign_in_with_key(&key).map(Signed::Key)
+                    }));
+                }
+            } else if self.username.trim().is_empty() || self.password.is_empty() {
                 self.error = Some("Enter your username and password.".into());
             } else {
                 self.error = None;
@@ -413,7 +539,9 @@ impl CredentialsForm {
                 let password = Secret::new(self.password.clone());
                 let device = device_or_default(&self.device_name);
                 self.task = Some(spawn(ui.ctx(), move || {
-                    source.sign_in(&username, &password, &device)
+                    source
+                        .sign_in(&username, &password, &device)
+                        .map(Signed::Step)
                 }));
             }
         }
@@ -498,8 +626,8 @@ pub(crate) struct Connected {
     pub status: Loadable<ServerStatus>,
     pub account: Loadable<AccountInfo>,
     pub libraries: Loadable<Vec<Library>>,
-    /// The library being looked at: its summary from the list, and its details.
-    pub open: Option<(Library, Loadable<Library>)>,
+    /// The library being browsed.
+    pub open: Option<crate::browse::LibraryView>,
     pub sessions: Loadable<Vec<DeviceSession>>,
     revoking: Option<(String, Task<Result<()>>)>,
     revoke_error: Option<String>,
@@ -549,8 +677,8 @@ impl Connected {
         ended |= self.account.poll();
         ended |= self.libraries.poll();
         ended |= self.sessions.poll();
-        if let Some((_, detail)) = &mut self.open {
-            ended |= detail.poll();
+        if let Some(view) = &mut self.open {
+            ended |= std::mem::take(&mut view.ended);
         }
         if let Some((_, task)) = &mut self.revoking
             && let Some(result) = task.poll()
@@ -577,46 +705,22 @@ impl Connected {
         self.sessions.start(ctx, move || s.sessions());
     }
 
-    /// The signed-in home: the account's libraries, or one library's details.
-    pub fn home(&mut self, ui: &mut Ui) {
+    /// The signed-in home: the account's libraries, or one library being browsed. `status` is
+    /// a download or playback being prepared, shown on the book's page.
+    pub fn home(
+        &mut self,
+        ui: &mut Ui,
+        status: Option<&str>,
+    ) -> Option<crate::browse::BrowseAction> {
         if let Loadable::Ready(status) = &self.status {
             update_banner(ui, &status.compatibility);
         }
-        if let Some((summary, detail)) = &mut self.open {
-            let back = ui
-                .button("⬅ Libraries")
-                .on_hover_text("Back to your libraries");
-            if back.clicked() {
+        if let Some(view) = &mut self.open {
+            let (action, back) = view.show(ui, status);
+            if back {
                 self.open = None;
-                return;
             }
-            let lib = detail.ready().unwrap_or(summary);
-            ui.heading(&lib.name);
-            if !lib.description.is_empty() {
-                ui.label(&lib.description);
-            }
-            card(ui, |ui| {
-                if let Some(access) = &lib.access {
-                    ui.label(access);
-                }
-                if let Some(created) = &lib.created {
-                    ui.label(format!("Created {}", short_time(created)));
-                }
-                ui.label(
-                    RichText::new("Browsing the books in a library arrives in the next update.")
-                        .weak(),
-                );
-            });
-            match detail {
-                Loadable::Loading(_) => {
-                    ui.spinner();
-                }
-                Loadable::Failed(e) if *e != Error::SignInRequired => {
-                    error_card(ui, &e.to_string())
-                }
-                _ => {}
-            }
-            return;
+            return action;
         }
 
         let name = self
@@ -647,7 +751,7 @@ impl Connected {
                     "📚",
                     "No libraries yet",
                     "Libraries you own or that are shared with you appear here. They are \
-                     created in the EchoBook web app.",
+                     created in the server's web app.",
                 );
                 retry = ui.button("Refresh").clicked();
             }
@@ -675,12 +779,9 @@ impl Connected {
             self.reload_libraries(ui.ctx());
         }
         if let Some(lib) = open {
-            let mut detail = Loadable::Idle;
-            let s = self.source.clone();
-            let id = lib.id.clone();
-            detail.start(ui.ctx(), move || s.library(&id));
-            self.open = Some((lib, detail));
+            self.open = Some(crate::browse::LibraryView::new(lib, self.source.clone()));
         }
+        None
     }
 
     /// The devices signed in to this account, each with a sign-out button.
@@ -768,6 +869,14 @@ pub(crate) fn update_banner(ui: &mut Ui, compatibility: &Compatibility) {
         Compatibility::ApiUnsupported => {
             "Update needed: this server speaks a different version of the EchoBook API.".into()
         }
+        Compatibility::ServerTooOld {
+            server,
+            found,
+            minimum,
+        } => format!(
+            "{server} version too old: this server runs {found}; EchoBook needs {minimum} or \
+             newer. Progress won't sync until the server is updated."
+        ),
     };
     let s = theme::scheme(ui.visuals().dark_mode);
     egui::Frame::new()

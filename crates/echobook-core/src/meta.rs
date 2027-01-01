@@ -40,6 +40,13 @@ pub enum Compatibility {
     ClientTooOld {
         required: String,
     },
+    /// The server is older than this app can talk to (another kind of server, such as an old
+    /// Audiobookshelf). Nothing is synced with it.
+    ServerTooOld {
+        server: &'static str,
+        found: String,
+        minimum: String,
+    },
 }
 
 impl ServerMeta {
@@ -58,6 +65,12 @@ impl ServerMeta {
         }
         Compatibility::Ok
     }
+}
+
+/// Whether dotted version `found` is at least `minimum` ("2.26.0" ≥ "2.9.1"). A leading `v` and
+/// anything after `-` or `+` are ignored.
+pub fn version_at_least(found: &str, minimum: &str) -> bool {
+    parse_version(found.trim().trim_start_matches('v')) >= parse_version(minimum)
 }
 
 fn parse_version(v: &str) -> Vec<u64> {
@@ -96,6 +109,14 @@ mod tests {
             meta(2, 2, "0.1.0").compatibility(Platform::Desktop, "0.1.0"),
             Compatibility::ApiUnsupported
         );
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(version_at_least("3.0.1", "2.26.0"));
+        assert!(version_at_least("v2.26.0", "2.26.0"));
+        assert!(!version_at_least("2.9.0", "2.26.0"));
+        assert!(!version_at_least("", "2.26.0"));
     }
 
     #[test]

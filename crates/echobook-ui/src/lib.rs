@@ -5,17 +5,28 @@
 //! in `echobook-core`.
 
 pub mod account;
+mod browse;
 pub mod comic;
 pub mod library;
 pub mod player;
 pub mod readalong;
 pub mod reader;
+mod remote;
 pub mod theme;
 
 pub use account::{FilePicker, Services};
 
 use account::{Connected, Flow, FlowEvent};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use browse::BrowseAction;
+use echobook_core::meta::Compatibility;
+use echobook_core::progress::Flushed;
+use echobook_core::recents::RemoteLink;
+use echobook_core::source::{Bookmark, ItemDetail, LibrarySource, ProgressUpdate};
+use remote::{Fetching, RemotePlayback};
 
 use echobook_core::accounts::SavedAccount;
 use echobook_core::features::{Entitlements, Feature, Locked, SPONSOR_URL};
@@ -121,6 +132,14 @@ pub struct EchoBookUi {
     pub audio: Option<player::AudioSession>,
     /// Text sync for the open EPUB and the audio, if there is any.
     pub read_along: Option<readalong::ReadAlong>,
+    /// A server book being downloaded or started: its server, account key and progress.
+    fetching: Option<(Arc<dyn LibrarySource>, String, Fetching)>,
+    /// The server audiobook playing now, with its play session.
+    remote: Option<RemotePlayback>,
+    /// Queued progress being sent.
+    flushing: Option<Task<Vec<Flushed>>>,
+    last_flush: Option<Instant>,
+    bookmarking: Option<Task<echobook_core::Result<Bookmark>>>,
 }
 
 impl EchoBookUi {
@@ -147,11 +166,17 @@ impl EchoBookUi {
             prefs,
             audio: None,
             read_along: None,
+            fetching: None,
+            remote: None,
+            flushing: None,
+            last_flush: None,
+            bookmarking: None,
         }
     }
 
     /// Open local files: an EPUB, a comic, or audio. Problems are shown as a notice.
     pub fn open_files(&mut self, paths: Vec<PathBuf>) {
+        self.end_remote();
         // An EPUB picked together with audio (and maybe an alignment.json) opens for read-along.
         let epub = paths
             .iter()
@@ -386,13 +411,60 @@ impl EchoBookUi {
             }
             Viewer::Comic(v) => (v.path.clone(), v.show(ui, &mut self.prefs)),
             Viewer::Audio => match &mut self.audio {
-                Some(a) => (a.key.clone(), a.show(ui, &self.entitlements)),
+                Some(a) => {
+                    if let Some(r) = &self.remote
+                        && r.key == a.key
+                    {
+                        let s = theme::scheme(ui.visuals().dark_mode);
+                        egui::Panel::top("remote_bar")
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(s.surface_container_high)
+                                    .inner_margin(egui::Margin::symmetric(12, 6)),
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Streaming from {}",
+                                            r.source.kind().label()
+                                        ))
+                                        .weak(),
+                                    );
+                                    if let Some(line) = r.fetcher.describe() {
+                                        ui.label(RichText::new(line).weak());
+                                    }
+                                    let busy = self.bookmarking.is_some();
+                                    if ui
+                                        .add_enabled(!busy, Button::new("🔖 Add bookmark"))
+                                        .clicked()
+                                    {
+                                        let secs = remote::seconds(&r.session.tracks, a.position());
+                                        let (src, id) =
+                                            (r.source.clone(), r.session.item_id.clone());
+                                        let title = format!(
+                                            "Bookmark at {}",
+                                            library::clock((secs * 1000.0) as u64)
+                                        );
+                                        let ctx = ui.ctx().clone();
+                                        self.bookmarking = Some(Task::spawn(
+                                            move || ctx.request_repaint(),
+                                            move || src.add_bookmark(&id, secs, &title),
+                                        ));
+                                    }
+                                });
+                            });
+                    }
+                    (a.key.clone(), a.show(ui, &self.entitlements))
+                }
                 None => (PathBuf::new(), vec![ViewerEvent::Close]),
             },
         };
         for event in events {
             match event {
                 ViewerEvent::Close => {
+                    // A server audiobook: end its play session with the last position.
+                    self.end_remote();
                     // Save where the narration was, then stop it with the book.
                     if let Some(a) = &self.audio
                         && matches!(self.viewer, Some(Viewer::Epub(_)))
@@ -422,6 +494,7 @@ impl EchoBookUi {
                         .services
                         .recents
                         .update(&path, |i| i.position = Some(position));
+                    self.moved(&path, position, ui.ctx());
                 }
                 ViewerEvent::Tapped(Position::Text(loc)) => {
                     if let (Some(r), Some(a)) = (&mut self.read_along, &self.audio) {
@@ -463,6 +536,31 @@ impl EchoBookUi {
     fn poll(&mut self, ctx: &egui::Context) {
         if !self.started {
             self.start(ctx);
+        }
+        self.poll_fetching(ctx);
+        self.flush_progress(ctx);
+        if let Some(task) = &mut self.bookmarking
+            && let Some(result) = task.poll()
+        {
+            self.bookmarking = None;
+            let text = match result {
+                Ok(b) => {
+                    if let Some(c) = &mut self.connected
+                        && let Some(view) = &mut c.open
+                        && let Some(item) = &mut view.item
+                        && item.summary.id == b.item_id
+                    {
+                        item.reload_bookmarks(ctx, &c.source);
+                    }
+                    format!("Bookmark added: {}", b.title)
+                }
+                Err(e) => format!("Couldn't add the bookmark: {e}"),
+            };
+            if let Some(a) = &mut self.audio {
+                a.notice = Some(text);
+            } else {
+                self.notice = Some(text);
+            }
         }
         if let Some(task) = &mut self.signing_out
             && let Some(result) = task.poll()
@@ -690,9 +788,463 @@ impl EchoBookUi {
             }
             return;
         }
-        if let Some(c) = &mut self.connected {
-            c.home(ui);
+        let status = self.fetching.as_ref().map(|(_, _, f)| f.describe());
+        let action = match &mut self.connected {
+            Some(c) => c.home(ui, status.as_deref()),
+            None => None,
+        };
+        if let Some(action) = action {
+            let ctx = ui.ctx().clone();
+            self.browse_action(action, &ctx);
         }
+    }
+
+    /// Open a book from a server: download the ebook, or start a play session.
+    fn browse_action(&mut self, action: BrowseAction, ctx: &egui::Context) {
+        let Some(c) = &self.connected else {
+            return;
+        };
+        if self.fetching.is_some() {
+            return;
+        }
+        let source = c.source.clone();
+        let account = c.saved.store_key.clone();
+        let (detail, start) = match action {
+            BrowseAction::Read(detail) => {
+                let Some(file) = detail.ebook.clone() else {
+                    return;
+                };
+                let id = detail.summary.id.clone();
+                let path = remote::cached(&self.services.cache_dir, &account, &id, &id, &file);
+                if path.exists() {
+                    self.open_remote_ebook(&account, &detail, path);
+                    return;
+                }
+                let progress = Arc::new(Mutex::new((0, file.size)));
+                let (p, dest, ctx2) = (progress.clone(), path.clone(), ctx.clone());
+                let s = source.clone();
+                let task = Task::spawn(
+                    {
+                        let ctx = ctx.clone();
+                        move || ctx.request_repaint()
+                    },
+                    move || {
+                        s.download(&file, &dest, &|done, total| {
+                            *p.lock().unwrap_or_else(|e| e.into_inner()) = (done, total);
+                            ctx2.request_repaint();
+                        })
+                    },
+                );
+                self.fetching = Some((
+                    source,
+                    account,
+                    Fetching::Ebook {
+                        detail,
+                        path,
+                        task,
+                        progress,
+                    },
+                ));
+                return;
+            }
+            BrowseAction::Listen(detail) => (detail, None),
+            BrowseAction::ListenFrom(detail, secs) => (detail, Some(secs)),
+        };
+        // One play session at a time: end the one playing now.
+        if self.remote.is_some() {
+            self.end_remote();
+            self.audio = None;
+            if matches!(self.viewer, Some(Viewer::Audio)) {
+                self.viewer = None;
+            }
+        }
+        let (s, id) = (source.clone(), detail.summary.id.clone());
+        let device = echobook_core::echobook::default_device_name();
+        let ctx2 = ctx.clone();
+        let task = Task::spawn(
+            move || ctx2.request_repaint(),
+            move || s.start_playback(&id, &device),
+        );
+        self.fetching = Some((
+            source,
+            account,
+            Fetching::Session {
+                detail,
+                start,
+                task,
+            },
+        ));
+    }
+
+    /// Pick up a download or play session being prepared.
+    fn poll_fetching(&mut self, ctx: &egui::Context) {
+        let Some((source, account, fetching)) = self.fetching.take() else {
+            return;
+        };
+        match fetching {
+            Fetching::Ebook {
+                detail,
+                path,
+                mut task,
+                progress,
+            } => match task.poll() {
+                None => {
+                    self.fetching = Some((
+                        source,
+                        account,
+                        Fetching::Ebook {
+                            detail,
+                            path,
+                            task,
+                            progress,
+                        },
+                    ))
+                }
+                Some(Ok(())) => self.open_remote_ebook(&account, &detail, path),
+                Some(Err(e)) => self.notice = Some(format!("Couldn't download the ebook: {e}")),
+            },
+            Fetching::Session {
+                detail,
+                start,
+                mut task,
+            } => match task.poll() {
+                None => {
+                    self.fetching = Some((
+                        source,
+                        account,
+                        Fetching::Session {
+                            detail,
+                            start,
+                            task,
+                        },
+                    ))
+                }
+                Some(Err(e)) => self.notice = Some(format!("Couldn't start listening: {e}")),
+                Some(Ok(session)) => {
+                    let start_secs =
+                        start.unwrap_or_else(|| self.resume_secs(&account, &detail, &session));
+                    let item = session.item_id.clone();
+                    let paths: Vec<PathBuf> = session
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            remote::cached(
+                                &self.services.cache_dir,
+                                &account,
+                                &item,
+                                &format!("{:03}", i + 1),
+                                t,
+                            )
+                        })
+                        .collect();
+                    let first = remote::locate(&session.tracks, start_secs).track;
+                    let ctx2 = ctx.clone();
+                    let fetcher = echobook_core::download::TrackFetcher::start(
+                        source.clone(),
+                        session.tracks.clone(),
+                        paths,
+                        first,
+                        move || ctx2.request_repaint(),
+                    );
+                    self.fetching = Some((
+                        source,
+                        account,
+                        Fetching::Tracks {
+                            session,
+                            start_secs,
+                            fetcher,
+                            first,
+                        },
+                    ));
+                }
+            },
+            Fetching::Tracks {
+                session,
+                start_secs,
+                fetcher,
+                first,
+            } => match fetcher.state(first) {
+                echobook_core::download::TrackState::Done => {
+                    self.play_remote(source, account, session, start_secs, fetcher)
+                }
+                echobook_core::download::TrackState::Failed(e) => {
+                    let (s, id) = (source.clone(), session.id.clone());
+                    std::thread::spawn(move || {
+                        let _ = s.close_playback(&id, None);
+                    });
+                    self.notice = Some(format!("Couldn't download the audio: {e}"));
+                }
+                _ => {
+                    self.fetching = Some((
+                        source,
+                        account,
+                        Fetching::Tracks {
+                            session,
+                            start_secs,
+                            fetcher,
+                            first,
+                        },
+                    ))
+                }
+            },
+        }
+    }
+
+    /// Where to start a server audiobook: the server's position, unless this device's is newer
+    /// (latest update wins).
+    fn resume_secs(
+        &self,
+        account: &str,
+        detail: &ItemDetail,
+        session: &echobook_core::source::PlaySession,
+    ) -> f64 {
+        let local = self.services.recents.list().iter().find(|i| {
+            i.remote
+                .as_ref()
+                .is_some_and(|l| l.account == account && l.item_id == detail.summary.id)
+                && i.kind == ItemKind::Audio
+        });
+        let local = local.and_then(|i| match (i.position, i.changed_ms) {
+            (Some(Position::Audio(a)), Some(ms)) => Some((remote::seconds(&session.tracks, a), ms)),
+            _ => None,
+        });
+        let queued = self
+            .services
+            .progress
+            .get(account, &detail.summary.id)
+            .and_then(|u| u.current_secs.map(|s| (s, u.changed_ms)));
+        let newest_local = [local, queued]
+            .into_iter()
+            .flatten()
+            .max_by_key(|(_, ms)| *ms);
+        match newest_local {
+            Some((secs, ms))
+                if !echobook_core::progress::remote_wins(Some(ms), detail.progress.as_ref()) =>
+            {
+                secs
+            }
+            _ => session.start_secs,
+        }
+    }
+
+    /// The first track needed is on disk: load the player.
+    fn play_remote(
+        &mut self,
+        source: Arc<dyn LibrarySource>,
+        account: String,
+        session: echobook_core::source::PlaySession,
+        start_secs: f64,
+        fetcher: Arc<echobook_core::download::TrackFetcher>,
+    ) {
+        let book = remote::audio_book(&session, fetcher.paths());
+        let start = remote::locate(&session.tracks, start_secs);
+        let remote = RemotePlayback::new(source, account, session, fetcher.clone(), start_secs);
+        let opened = (self.services.audio_output)()
+            .map_err(|e| e.to_string())
+            .and_then(|output| {
+                player::AudioSession::new(
+                    remote.key.clone(),
+                    output,
+                    book,
+                    Box::new(remote::CachedOpener(fetcher)),
+                    Some(start),
+                )
+                .map_err(|e| e.to_string())
+            });
+        match opened {
+            Ok(session) => {
+                self.audio = Some(session);
+                self.read_along = None;
+                self.viewer = Some(Viewer::Audio);
+                self.remote = Some(remote);
+            }
+            Err(e) => {
+                remote.close(start);
+                self.notice = Some(format!("Couldn't start the player: {e}"));
+            }
+        }
+    }
+
+    /// Open a downloaded ebook, linked to its book on the server, at the newer of the two
+    /// positions (latest update wins).
+    fn open_remote_ebook(&mut self, account: &str, detail: &ItemDetail, path: PathBuf) {
+        self.open_files(vec![path.clone()]);
+        if self.viewer.is_none() {
+            return;
+        }
+        let link = RemoteLink {
+            account: account.to_string(),
+            item_id: detail.summary.id.clone(),
+        };
+        let author = (!detail.summary.authors.is_empty()).then(|| detail.summary.authors.clone());
+        let _ = self.services.recents.update(&path, |i| {
+            i.remote = Some(link);
+            if i.author.is_none() {
+                i.author = author;
+            }
+        });
+        let local_ms = self.services.recents.get(&path).and_then(|i| i.changed_ms);
+        let Some(p) = &detail.progress else {
+            return;
+        };
+        if !echobook_core::progress::remote_wins(local_ms, Some(p)) {
+            return;
+        }
+        let Some(loc) = &p.ebook_location else {
+            return;
+        };
+        let epub = matches!(self.viewer, Some(Viewer::Epub(_)));
+        match (&mut self.viewer, remote::remote_position(loc, epub)) {
+            (Some(Viewer::Epub(v)), Some(Position::Text(t))) if v.position.spine != t.spine => {
+                v.go(t)
+            }
+            (Some(Viewer::Comic(v)), Some(Position::Page { page })) => {
+                v.page = page.min(v.page_count().saturating_sub(1));
+            }
+            _ => {}
+        }
+    }
+
+    /// The reader or player moved: report it to the book's server, if it came from one.
+    fn moved(&mut self, path: &std::path::Path, position: Position, ctx: &egui::Context) {
+        if let (Position::Audio(a), Some(r)) = (position, &mut self.remote)
+            && r.key == path
+        {
+            if let Some(update) = r.moved(ctx, a) {
+                let (acc, item) = (r.account.clone(), r.session.item_id.clone());
+                self.queue_progress(&acc, &item, update);
+            }
+            self.save_streamed();
+            return;
+        }
+        let Some(link) = self
+            .services
+            .recents
+            .get(path)
+            .and_then(|i| i.remote.clone())
+        else {
+            return;
+        };
+        let update = match (position, &mut self.viewer) {
+            (Position::Text(loc), Some(Viewer::Epub(v))) => {
+                let chars = v.chapter().chars;
+                let spine = v.book().spine.len();
+                remote::epub_update(loc, chars, spine)
+            }
+            (Position::Page { page }, Some(Viewer::Comic(v))) => {
+                remote::page_update(page, v.page_count())
+            }
+            (Position::Audio(a), _) => match &self.audio {
+                Some(s) => remote::audio_update(
+                    (s.book.track_start_ms(a.track) + a.ms) as f64 / 1000.0,
+                    s.book.duration_ms() as f64 / 1000.0,
+                ),
+                None => return,
+            },
+            _ => return,
+        };
+        let changed = update.changed_ms;
+        let _ = self
+            .services
+            .recents
+            .update(path, |i| i.changed_ms = Some(changed));
+        self.queue_progress(&link.account, &link.item_id, update);
+    }
+
+    /// Once every track of a streamed book is downloaded, keep it in the recent items so it can
+    /// be played again offline.
+    fn save_streamed(&mut self) {
+        let Some(r) = &mut self.remote else {
+            return;
+        };
+        if r.saved || !r.fetcher.all_done() {
+            return;
+        }
+        r.saved = true;
+        let mut item = RecentItem::new(ItemKind::Audio, r.key.clone(), r.session.title.clone());
+        item.author = r.session.author.clone();
+        item.audio = r.fetcher.paths().to_vec();
+        item.remote = Some(RemoteLink {
+            account: r.account.clone(),
+            item_id: r.session.item_id.clone(),
+        });
+        if let Some(a) = &self.audio {
+            item.position = Some(Position::Audio(a.position()));
+            item.changed_ms = Some(echobook_core::progress::now_ms());
+        }
+        let _ = self.services.recents.opened(item);
+    }
+
+    /// End the server play session, if one is playing, at the player's position.
+    fn end_remote(&mut self) {
+        let Some(r) = self.remote.take() else {
+            return;
+        };
+        let pos = match &self.audio {
+            Some(a) if a.key == r.key => a.position(),
+            _ => r.last_position(),
+        };
+        let (account, item) = (r.account.clone(), r.session.item_id.clone());
+        let update = r.close(pos);
+        self.queue_progress(&account, &item, update);
+    }
+
+    fn queue_progress(&mut self, account: &str, item_id: &str, update: ProgressUpdate) {
+        if let Err(e) = self.services.progress.push(account, item_id, update) {
+            self.notice = Some(format!("Couldn't save your progress to send later: {e}"));
+        }
+    }
+
+    /// Send queued progress to the active account's server now and then, once it has said it
+    /// is compatible.
+    fn flush_progress(&mut self, ctx: &egui::Context) {
+        if let Some(task) = &mut self.flushing {
+            let Some(results) = task.poll() else {
+                return;
+            };
+            self.flushing = None;
+            for (p, result) in results {
+                let done = match result {
+                    Ok(_) => true,
+                    // Refused for good (the book is gone, say): don't retry forever.
+                    Err(echobook_core::Error::Api { status, .. }) => {
+                        (400..500).contains(&status) && status != 429
+                    }
+                    Err(echobook_core::Error::Unsupported(_)) => true,
+                    Err(_) => false,
+                };
+                if done {
+                    let _ =
+                        self.services
+                            .progress
+                            .done(&p.account, &p.item_id, p.update.changed_ms);
+                }
+            }
+        }
+        let Some(c) = &self.connected else {
+            return;
+        };
+        if !matches!(
+            c.status.ready().map(|s| &s.compatibility),
+            Some(Compatibility::Ok)
+        ) || self
+            .last_flush
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+        {
+            return;
+        }
+        let pending = self.services.progress.pending(&c.saved.store_key);
+        if pending.is_empty() {
+            return;
+        }
+        self.last_flush = Some(Instant::now());
+        let source = c.source.clone();
+        let ctx = ctx.clone();
+        self.flushing = Some(Task::spawn(
+            move || ctx.request_repaint(),
+            move || echobook_core::progress::flush(source.as_ref(), &pending),
+        ));
     }
 
     fn account_card(&mut self, ui: &mut Ui) {
@@ -714,8 +1266,12 @@ impl EchoBookUi {
                     ui.label(RichText::new(&c.saved.server).weak());
                     if let Some(status) = c.status.ready() {
                         ui.label(
-                            RichText::new(format!("EchoBook server {}", status.server_version))
-                                .weak(),
+                            RichText::new(format!(
+                                "{} server {}",
+                                c.source.kind().label(),
+                                status.server_version
+                            ))
+                            .weak(),
                         );
                     }
                     ui.label(
@@ -726,7 +1282,9 @@ impl EchoBookUi {
                         .weak(),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Signed-in devices").clicked() {
+                        if c.source.supports_device_list()
+                            && ui.button("Signed-in devices").clicked()
+                        {
                             action = Some(AccountAction::Sessions);
                         }
                         if ui.button("Sign out").clicked() {
@@ -950,6 +1508,209 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the screen never got there");
+    }
+
+    /// Audiobookshelf through the screens against a mock server: detect it, sign in with an API
+    /// key, browse a library and a book's page, read the ebook at the server's place, listen
+    /// (session, track download, close), and send the queued progress.
+    #[test]
+    fn audiobookshelf_through_the_screens() {
+        use serde_json::json;
+        let mut server = mockito::Server::new();
+        let j = |v: serde_json::Value| v.to_string();
+        server
+            .mock("GET", "/status")
+            .with_body(j(json!({"app": "audiobookshelf", "serverVersion": "3.0.1",
+                "isInit": true, "authMethods": ["local"]})))
+            .create();
+        server
+            .mock("GET", "/api/me")
+            .match_header("authorization", "Bearer key-1")
+            .with_body(j(json!({"id": "u1", "username": "ann", "bookmarks": [
+                {"libraryItemId": "li_1", "title": "Start", "time": 1, "createdAt": 1}]})))
+            .create();
+        server
+            .mock("GET", "/api/libraries")
+            .with_body(j(
+                json!({"libraries": [{"id": "lib_1", "name": "Books", "mediaType": "book"}]}),
+            ))
+            .create();
+        let item = json!({"id": "li_1", "libraryId": "lib_1", "mediaType": "book",
+            "media": {"metadata": {"title": "Two Chapters", "authorName": "Ann"},
+                      "duration": 2.0, "numTracks": 1, "ebookFormat": "epub"}});
+        server
+            .mock("GET", "/api/libraries/lib_1/items")
+            .match_query(mockito::Matcher::Any)
+            .with_body(j(json!({"results": [item], "total": 1})))
+            .create();
+        server
+            .mock("GET", "/api/items/li_1")
+            .match_query(mockito::Matcher::Any)
+            .with_body(j(json!({"id": "li_1", "libraryId": "lib_1", "mediaType": "book",
+                "media": {"metadata": {"title": "Two Chapters", "authorName": "Ann",
+                                       "description": "<p>A test.</p>"},
+                          "duration": 2.0,
+                          "audioFiles": [{"index": 1, "ino": "11", "duration": 2.0,
+                                          "mimeType": "audio/wav", "metadata": {"filename": "a.wav"}}],
+                          "chapters": [{"start": 0, "end": 2, "title": "Only"}],
+                          "ebookFile": {"ino": "22", "ebookFormat": "epub", "metadata": {"filename": "b.epub"}}},
+                "userMediaProgress": {"libraryItemId": "li_1", "currentTime": 0.5, "duration": 2.0,
+                    "progress": 0.25, "ebookLocation": "epubcfi(/6/4!/4)", "ebookProgress": 0.5,
+                    "lastUpdate": 1000}})))
+            .create();
+        let epub = crate::fixtures::epub3();
+        let ebook = server
+            .mock("GET", "/api/items/li_1/ebook")
+            .with_body(epub)
+            .expect(1)
+            .create();
+        server
+            .mock("POST", "/api/items/li_1/play")
+            .with_body(j(
+                json!({"id": "ses_1", "libraryItemId": "li_1", "displayTitle": "Two Chapters",
+                "duration": 2.0, "playMethod": 0, "currentTime": 0.5,
+                "chapters": [{"start": 0, "end": 2, "title": "Only"}],
+                "audioTracks": [{"index": 1, "startOffset": 0, "duration": 2.0,
+                    "contentUrl": "/api/items/li_1/file/11", "mimeType": "audio/wav",
+                    "metadata": {"filename": "a.wav"}}]}),
+            ))
+            .create();
+        server
+            .mock("GET", "/api/items/li_1/file/11")
+            .with_body(wav_bytes(2))
+            .create();
+        let close = server
+            .mock("POST", "/api/session/ses_1/close")
+            .with_body("OK")
+            .create();
+        server
+            .mock("GET", "/api/me/progress/li_1")
+            .with_body(j(
+                json!({"libraryItemId": "li_1", "currentTime": 0.5, "lastUpdate": 1000}),
+            ))
+            .create();
+        // Once for the reading position, once for the listening position at close (the mock's
+        // progress never gets newer, so the queued copy is sent too).
+        let patch = server
+            .mock("PATCH", "/api/me/progress/li_1")
+            .with_body("OK")
+            .expect(2)
+            .create();
+
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut app = quiet_app();
+        let cache = tempfile::tempdir().unwrap();
+        app.services.cache_dir = cache.path().to_path_buf();
+        frame(&mut app, &ctx, 1024.0);
+        let Some(Flow::Server(form)) = &mut app.flow else {
+            panic!("expected the add-server screen")
+        };
+        form.url = server.url();
+        form.submit_now = true;
+        frames_until(&mut app, &ctx, |a| {
+            matches!(a.flow, Some(Flow::Credentials(_)))
+        });
+        let Some(Flow::Credentials(form)) = &mut app.flow else {
+            unreachable!()
+        };
+        form.set_api_key("key-1");
+        form.submit_now = true;
+        frames_until(&mut app, &ctx, |a| {
+            a.connected
+                .as_ref()
+                .is_some_and(|c| c.libraries.ready().is_some())
+        });
+        let saved = app.services.accounts.active().unwrap().clone();
+        assert_eq!(
+            saved.kind,
+            echobook_core::source::SourceKind::Audiobookshelf
+        );
+        assert!(saved.label().contains("(Audiobookshelf)"));
+
+        // Browse: the library's books, then the book's page.
+        let c = app.connected.as_mut().unwrap();
+        let lib = c.libraries.ready().unwrap()[0].clone();
+        c.open = Some(browse::LibraryView::new(lib, c.source.clone()));
+        frames_until(&mut app, &ctx, |a| {
+            a.connected
+                .as_ref()
+                .unwrap()
+                .open
+                .as_ref()
+                .unwrap()
+                .items()
+                .len()
+                == 1
+        });
+        let c = app.connected.as_mut().unwrap();
+        let view = c.open.as_mut().unwrap();
+        let summary = view.items()[0].clone();
+        view.item = Some(browse::ItemView::new(&ctx, summary, c.source.clone()));
+        frames_until(&mut app, &ctx, |a| {
+            let view = a.connected.as_ref().unwrap().open.as_ref().unwrap();
+            view.item.as_ref().unwrap().detail.ready().is_some()
+        });
+        frame(&mut app, &ctx, 360.0);
+        let detail = {
+            let view = app.connected.as_ref().unwrap().open.as_ref().unwrap();
+            view.item.as_ref().unwrap().detail.ready().unwrap().clone()
+        };
+
+        // Read: downloaded to the cache and opened at the server's chapter (spine 1).
+        app.browse_action(BrowseAction::Read(Box::new(detail.clone())), &ctx);
+        frames_until(&mut app, &ctx, |a| {
+            matches!(a.viewer, Some(Viewer::Epub(_)))
+        });
+        ebook.assert();
+        let Some(Viewer::Epub(v)) = &app.viewer else {
+            unreachable!()
+        };
+        assert_eq!(v.position.spine, 1);
+        let path = v.path.clone();
+        assert!(path.starts_with(cache.path()));
+        let link = app
+            .services
+            .recents
+            .get(&path)
+            .unwrap()
+            .remote
+            .clone()
+            .unwrap();
+        assert_eq!(link.item_id, "li_1");
+        // Moving in the book queues progress for the server.
+        app.moved(
+            &path,
+            Position::Text(echobook_core::locator::TextLocator::new(0, 0)),
+            &ctx,
+        );
+        let queued = app.services.progress.get(&saved.store_key, "li_1").unwrap();
+        assert_eq!(queued.ebook_location.as_deref(), Some("epubcfi(/6/2!/4)"));
+        app.viewer = None;
+
+        // Listen: a play session, the track downloaded, then played from the server's place.
+        app.browse_action(BrowseAction::Listen(Box::new(detail)), &ctx);
+        frames_until(&mut app, &ctx, |a| {
+            matches!(a.viewer, Some(Viewer::Audio)) && a.remote.is_some()
+        });
+        assert_eq!(app.audio.as_ref().unwrap().book.chapters[0].title, "Only");
+        assert_eq!(app.audio.as_ref().unwrap().position().ms, 500);
+        frame(&mut app, &ctx, 1024.0);
+        app.end_remote();
+        for _ in 0..200 {
+            if close.matched() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        close.assert();
+
+        // The queued progress goes out once the server is known to be compatible.
+        app.last_flush = None;
+        frames_until(&mut app, &ctx, |a| {
+            a.flushing.is_none() && a.services.progress.is_empty()
+        });
+        patch.assert();
     }
 
     /// Add a server, sign in with a two-factor code, see the libraries, open the devices page

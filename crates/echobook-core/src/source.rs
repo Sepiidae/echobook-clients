@@ -1,9 +1,14 @@
 //! [`LibrarySource`]: one account on one library server, whatever kind of server it is.
 //!
-//! EchoBook is the only kind so far. OPDS catalogs and the native APIs of other open-source
-//! library servers (Audiobookshelf, Kavita, Komga, Calibre, Jellyfin) come later (#9) as more
-//! implementations of the same trait, so the screens, offline cache and progress queue work the
-//! same for all of them. Everything here is read-only for library content.
+//! Two kinds so far: EchoBook ([`crate::echobook`]) and Audiobookshelf ([`crate::abs`]). OPDS
+//! catalogs and the native APIs of other open-source library servers (Kavita, Komga, Calibre,
+//! Jellyfin) come later (#9) as more implementations of the same trait, so the screens, offline
+//! cache and progress queue work the same for all of them.
+//!
+//! Everything here is read-only for library content. The only writes are the user's own state:
+//! progress, bookmarks and play sessions. Browsing, playback, progress and bookmarks have
+//! default implementations that answer [`Error::Unsupported`], so a kind of server can grow into
+//! them one at a time.
 //!
 //! Every method blocks on the network; the UI calls them from a background thread
 //! ([`crate::task`]).
@@ -20,12 +25,16 @@ use crate::secret::Secret;
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
     EchoBook,
+    Audiobookshelf,
 }
 
 impl SourceKind {
+    pub const ALL: [SourceKind; 2] = [SourceKind::EchoBook, SourceKind::Audiobookshelf];
+
     pub fn label(self) -> &'static str {
         match self {
             SourceKind::EchoBook => "EchoBook",
+            SourceKind::Audiobookshelf => "Audiobookshelf",
         }
     }
 }
@@ -88,6 +97,204 @@ pub struct Library {
     pub created: Option<String>,
 }
 
+/// What kind of book an item is. A book with both audio and an ebook file is [`ItemKind::Both`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    Audiobook,
+    Ebook,
+    Both,
+}
+
+impl ItemKind {
+    pub fn has_audio(self) -> bool {
+        matches!(self, ItemKind::Audiobook | ItemKind::Both)
+    }
+
+    pub fn has_ebook(self) -> bool {
+        matches!(self, ItemKind::Ebook | ItemKind::Both)
+    }
+}
+
+/// A book in a list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemSummary {
+    pub id: String,
+    pub library_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    /// Authors as one line ("Ann Leckie, Becky Chambers").
+    pub authors: String,
+    pub narrators: String,
+    /// "The Expanse #3".
+    pub series: Option<String>,
+    pub kind: ItemKind,
+    /// Seconds of audio, when there is audio.
+    pub duration_secs: Option<f64>,
+    /// `epub`, `pdf`, `cbz`… when there is an ebook file.
+    pub ebook_format: Option<String>,
+    pub has_cover: bool,
+}
+
+/// A chapter on the book's timeline, in seconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterInfo {
+    pub title: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
+/// A file that can be downloaded from the server (an audio track, an ebook).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaFile {
+    /// The server's id for the file.
+    pub id: String,
+    pub name: String,
+    /// Where to fetch it with [`LibrarySource::download`]; on the same server.
+    pub url: String,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+    /// For audio: length, and where it starts on the book's timeline.
+    pub duration_secs: f64,
+    pub start_secs: f64,
+}
+
+impl MediaFile {
+    /// A lower-case file extension for the cached copy, from the name or the media type.
+    pub fn extension(&self) -> String {
+        let from_name = std::path::Path::new(&self.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+        from_name.unwrap_or_else(|| {
+            match self.mime.as_deref().unwrap_or_default() {
+                "audio/mpeg" | "audio/mp3" => "mp3",
+                "audio/mp4" | "audio/x-m4b" | "audio/aac" | "audio/x-m4a" => "m4b",
+                "audio/flac" | "audio/x-flac" => "flac",
+                "audio/ogg" => "ogg",
+                "audio/opus" => "opus",
+                "application/epub+zip" => "epub",
+                "application/pdf" => "pdf",
+                "application/vnd.comicbook+zip" | "application/x-cbz" => "cbz",
+                _ => "bin",
+            }
+            .to_string()
+        })
+    }
+}
+
+/// The user's place in a book, as the server keeps it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaProgress {
+    pub item_id: String,
+    /// Seconds into the audio.
+    pub current_secs: f64,
+    pub duration_secs: f64,
+    /// 0.0–1.0 through the audio.
+    pub progress: f64,
+    pub finished: bool,
+    /// Where the ebook is open, in the server's own format (an EPUB CFI, a page number).
+    pub ebook_location: Option<String>,
+    /// 0.0–1.0 through the ebook.
+    pub ebook_progress: Option<f64>,
+    /// When it last changed, in milliseconds since the Unix epoch.
+    pub last_update_ms: i64,
+}
+
+/// A change to the user's place in a book. Fields left `None` are not changed.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ProgressUpdate {
+    pub current_secs: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub progress: Option<f64>,
+    pub finished: Option<bool>,
+    pub ebook_location: Option<String>,
+    pub ebook_progress: Option<f64>,
+    /// When the change was made on this device, in milliseconds since the Unix epoch. The
+    /// latest change wins.
+    pub changed_ms: i64,
+}
+
+/// A saved place in an audiobook.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bookmark {
+    pub item_id: String,
+    pub time_secs: f64,
+    pub title: String,
+    pub created_ms: i64,
+}
+
+/// A book with what is needed to read or play it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemDetail {
+    pub summary: ItemSummary,
+    pub description: Option<String>,
+    pub publisher: Option<String>,
+    pub published: Option<String>,
+    pub chapters: Vec<ChapterInfo>,
+    /// Audio tracks in play order.
+    pub tracks: Vec<MediaFile>,
+    pub ebook: Option<MediaFile>,
+    pub progress: Option<MediaProgress>,
+}
+
+/// One page of a longer list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// How many there are in all.
+    pub total: usize,
+}
+
+/// A way of narrowing the books in a library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Browse {
+    All,
+    Author(String),
+    Series(String),
+    Collection(String),
+}
+
+/// An author, series or collection: something that groups books.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub book_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SearchResults {
+    pub items: Vec<ItemSummary>,
+    pub authors: Vec<Group>,
+    pub series: Vec<Group>,
+}
+
+/// A listening session the server knows about, with the audio to play.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaySession {
+    pub id: String,
+    pub item_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub tracks: Vec<MediaFile>,
+    pub chapters: Vec<ChapterInfo>,
+    /// Where the server says listening left off.
+    pub start_secs: f64,
+    pub duration_secs: f64,
+}
+
+/// Listening since the last sync, sent with [`LibrarySource::sync_playback`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListenSync {
+    /// Position in the whole book.
+    pub current_secs: f64,
+    /// Seconds actually listened since the previous sync.
+    pub listened_secs: f64,
+    pub duration_secs: f64,
+}
+
 /// A device signed in to the account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSession {
@@ -120,6 +327,16 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
 
     fn sign_in(&self, username: &str, password: &Secret, device_name: &str) -> Result<SignInStep>;
 
+    /// Whether [`LibrarySource::sign_in_with_key`] works for this kind of server.
+    fn supports_api_key(&self) -> bool {
+        false
+    }
+
+    /// Sign in with an API key made in the server's own settings instead of a password.
+    fn sign_in_with_key(&self, _key: &Secret) -> Result<String> {
+        Err(Error::Unsupported("signing in with an API key"))
+    }
+
     fn submit_second_factor(&self, challenge: &Challenge, code: &str) -> Result<()>;
 
     /// Sign this device out and forget the saved sign-in. The local sign-in is forgotten even
@@ -132,11 +349,100 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
 
     fn library(&self, id: &str) -> Result<Library>;
 
+    /// Whether [`LibrarySource::sessions`] lists the account's signed-in devices.
+    fn supports_device_list(&self) -> bool {
+        true
+    }
+
     fn sessions(&self) -> Result<Vec<DeviceSession>> {
         Err(Error::Unsupported("listing signed-in devices"))
     }
 
     fn revoke_session(&self, _id: &str) -> Result<()> {
         Err(Error::Unsupported("signing other devices out"))
+    }
+
+    /// A page of the books in a library (pages count from 0). Podcasts are left out.
+    fn items(
+        &self,
+        _library_id: &str,
+        _browse: &Browse,
+        _page: usize,
+        _per_page: usize,
+    ) -> Result<Page<ItemSummary>> {
+        Err(Error::Unsupported("browsing books yet"))
+    }
+
+    fn authors(&self, _library_id: &str) -> Result<Vec<Group>> {
+        Err(Error::Unsupported("browsing by author yet"))
+    }
+
+    fn series(&self, _library_id: &str) -> Result<Vec<Group>> {
+        Err(Error::Unsupported("browsing by series yet"))
+    }
+
+    fn collections(&self, _library_id: &str) -> Result<Vec<Group>> {
+        Err(Error::Unsupported("collections yet"))
+    }
+
+    fn search(&self, _library_id: &str, _query: &str) -> Result<SearchResults> {
+        Err(Error::Unsupported("searching yet"))
+    }
+
+    /// One book, with its files, chapters and the user's progress.
+    fn item(&self, _id: &str) -> Result<ItemDetail> {
+        Err(Error::Unsupported("opening books yet"))
+    }
+
+    /// The cover picture's bytes (JPEG, PNG or WebP).
+    fn cover(&self, _item_id: &str) -> Result<Vec<u8>> {
+        Err(Error::Unsupported("covers yet"))
+    }
+
+    /// Fetch `file` to `dest`. A partial `dest` left by an earlier attempt is resumed with an HTTP
+    /// Range request. `progress` is told bytes done and the total, when known.
+    fn download(
+        &self,
+        _file: &MediaFile,
+        _dest: &std::path::Path,
+        _progress: &dyn Fn(u64, Option<u64>),
+    ) -> Result<()> {
+        Err(Error::Unsupported("downloads yet"))
+    }
+
+    /// Start listening to a book: the server opens a play session and says which tracks to play.
+    fn start_playback(&self, _item_id: &str, _device_name: &str) -> Result<PlaySession> {
+        Err(Error::Unsupported("listening yet"))
+    }
+
+    /// Report the listening position of an open play session.
+    fn sync_playback(&self, _session_id: &str, _sync: &ListenSync) -> Result<()> {
+        Err(Error::Unsupported("listening yet"))
+    }
+
+    /// End a play session, with a last position if there is one.
+    fn close_playback(&self, _session_id: &str, _sync: Option<&ListenSync>) -> Result<()> {
+        Err(Error::Unsupported("listening yet"))
+    }
+
+    /// The user's progress in one book; `None` if they haven't started it.
+    fn progress(&self, _item_id: &str) -> Result<Option<MediaProgress>> {
+        Err(Error::Unsupported("progress sync yet"))
+    }
+
+    fn update_progress(&self, _item_id: &str, _update: &ProgressUpdate) -> Result<()> {
+        Err(Error::Unsupported("progress sync yet"))
+    }
+
+    fn bookmarks(&self, _item_id: &str) -> Result<Vec<Bookmark>> {
+        Err(Error::Unsupported("bookmarks yet"))
+    }
+
+    fn add_bookmark(&self, _item_id: &str, _time_secs: f64, _title: &str) -> Result<Bookmark> {
+        Err(Error::Unsupported("bookmarks yet"))
+    }
+
+    fn remove_bookmark(&self, _item_id: &str, _time_secs: f64) -> Result<()> {
+        Err(Error::Unsupported("bookmarks yet"))
     }
 }

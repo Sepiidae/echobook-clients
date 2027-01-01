@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -22,6 +22,11 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// given, and a trailing `/api/v1` or `/` is dropped. The result always ends in `/`, so API paths
 /// join onto it even when the server lives under a sub-path.
 pub fn normalize_server_url(input: &str) -> Result<Url> {
+    normalize_with_suffixes(input, &["/api/v1", "/api"])
+}
+
+/// [`normalize_server_url`], dropping the given API suffixes instead.
+pub fn normalize_with_suffixes(input: &str, suffixes: &[&str]) -> Result<Url> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidUrl("enter the server's address".into()));
@@ -38,7 +43,7 @@ pub fn normalize_server_url(input: &str) -> Result<Url> {
     url.set_query(None);
     url.set_fragment(None);
     let mut path = url.path().trim_end_matches('/').to_string();
-    for suffix in ["/api/v1", "/api"] {
+    for suffix in suffixes {
         if let Some(p) = path.strip_suffix(suffix) {
             path = p.to_string();
         }
@@ -101,38 +106,78 @@ impl Http {
         bearer: Option<&Secret>,
         body: Option<&B>,
     ) -> Result<T> {
-        self.check_rate_limit()?;
-        let url = self
-            .base
-            .join(path.trim_start_matches('/'))
-            .map_err(|e| Error::InvalidUrl(e.to_string()))?;
-        let mut req: RequestBuilder = self.client.request(method, url);
+        let mut req = self.request(method, path)?;
         if let Some(token) = bearer {
             req = req.bearer_auth(token.expose());
         }
         if let Some(body) = body {
             req = req.json(body);
         }
+        self.json(req)
+    }
+
+    /// The URL for `path` (relative to the base URL) or for an absolute URL on the same server.
+    /// Anything pointing at another host is refused, so credentials never leave this server.
+    pub fn url(&self, path: &str) -> Result<Url> {
+        let url = if path.contains("://") {
+            Url::parse(path).map_err(|e| Error::InvalidUrl(e.to_string()))?
+        } else {
+            self.base
+                .join(path.trim_start_matches('/'))
+                .map_err(|e| Error::InvalidUrl(e.to_string()))?
+        };
+        if url.origin() != self.base.origin() {
+            return Err(Error::InvalidUrl(format!(
+                "{} isn't on this server",
+                url.host_str().unwrap_or("that address")
+            )));
+        }
+        Ok(url)
+    }
+
+    /// A request to `path` (see [`Http::url`]), once any `429` wait is over. Send it with
+    /// [`Http::json`], [`Http::text`] or [`Http::send`].
+    pub fn request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+        self.check_rate_limit()?;
+        Ok(self.client.request(method, self.url(path)?))
+    }
+
+    /// Send `req` and decode a JSON answer. An empty body decodes as `null`.
+    pub fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
+        let text = self.text(req)?;
+        let text = if text.trim().is_empty() {
+            "null"
+        } else {
+            &text
+        };
+        serde_json::from_str(text).map_err(|e| Error::Decode(e.to_string()))
+    }
+
+    /// Send `req` and return the body of a successful answer as text.
+    pub fn text(&self, req: RequestBuilder) -> Result<String> {
+        self.send(req)?
+            .text()
+            .map_err(|e| Error::Network(error_chain(&e)))
+    }
+
+    /// Send `req`. A successful response is returned unread (for downloads); anything else
+    /// becomes an [`Error`].
+    pub fn send(&self, req: RequestBuilder) -> Result<Response> {
         let resp = req.send().map_err(|e| Error::Network(error_chain(&e)))?;
         let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .map(parse_retry_after);
-        let text = resp.text().map_err(|e| Error::Network(error_chain(&e)))?;
-
-        if status.is_success() {
-            let text = if text.trim().is_empty() {
-                "null"
-            } else {
-                &text
-            };
-            return serde_json::from_str(text).map_err(|e| Error::Decode(e.to_string()));
-        }
+        let text = resp.text().unwrap_or_default();
         let detail = serde_json::from_str::<ErrorBody>(&text)
             .ok()
-            .and_then(|b| b.message());
+            .and_then(|b| b.message())
+            .or_else(|| plain_message(&text));
         Err(match status {
             StatusCode::TOO_MANY_REQUESTS => {
                 let wait = retry_after
@@ -172,6 +217,18 @@ impl Http {
     }
 }
 
+/// A short plain-text error body ("Library not found"), as some servers send. HTML pages and
+/// long bodies are ignored.
+fn plain_message(text: &str) -> Option<String> {
+    let t = text.trim();
+    let ok = !t.is_empty()
+        && t.len() <= 200
+        && !t.starts_with('<')
+        && !t.starts_with('{')
+        && !t.contains('\n');
+    ok.then(|| t.to_string())
+}
+
 fn default_detail(status: StatusCode) -> String {
     match status.as_u16() {
         403 => "You don't have permission to do that.".into(),
@@ -195,7 +252,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 }
 
 /// An error and its causes on one line ("error sending request: connection refused").
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     let mut msg = e.to_string();
     let mut source = e.source();
     while let Some(s) = source {

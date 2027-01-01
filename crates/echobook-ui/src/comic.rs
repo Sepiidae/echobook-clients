@@ -67,6 +67,10 @@ impl ComicView {
         }
     }
 
+    pub fn page_count(&self) -> usize {
+        self.comic.page_count()
+    }
+
     pub fn title(&self) -> String {
         self.comic.title.clone().unwrap_or_else(|| {
             self.path
