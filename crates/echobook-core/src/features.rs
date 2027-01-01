@@ -1,66 +1,133 @@
-//! Feature gates. **The only place** in EchoBook where features are gated.
+//! Feature guards. **The only place** in EchoBook where features are gated.
 //!
-//! EchoBook is MIT licensed, so these gates are a nudge toward supporting the project, not copy
-//! protection. An entitlement is a token signed with the project's Ed25519 key, which the server
-//! stores on the user's account and hands to each of their devices:
+//! Only *nice-to-have*, top-level features are gated. What a reader or listener needs is always
+//! free, and must never be added to [`Feature`]:
 //!
-//! ```text
-//! base64url(payload JSON) "." base64url(64-byte signature over the payload bytes)
-//! payload = {"sub": "<user id>", "features": ["offline_series", ...], "exp": <unix seconds>}
-//! ```
+//! - browse, search, stream, read (EPUB, PDF, comics), listen
+//! - progress sync, bookmarks, playback speed, basic sleep timer
+//! - downloading a single book for offline use
+//! - read-along (pages turning in time with the audio)
+//!
+//! A supporter feature is unlocked by a [`License`] whose 128-bit mask has the feature's
+//! [`Feature::bit`] set. Guards are checked before a feature *starts*. They never interrupt
+//! reading or playback already in progress.
 
-use std::collections::BTreeSet;
+use crate::license::{License, LicenseError};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
+/// Where the "Support EchoBook" link goes.
+pub const SPONSOR_URL: &str = "https://github.com/sponsors/Sepiidae";
 
-/// Features that need an entitlement. Anything not listed here is free.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Feature {
-    /// Download a whole series, and download the next book automatically.
-    OfflineSeries,
-    /// More than [`FREE_DEVICE_LIMIT`] devices signed in at once.
-    UnlimitedDevices,
-    /// Desktop app serves its offline cache to TVs over DLNA.
-    DlnaCast,
-    /// Extra themes.
-    Themes,
-    /// Listening and reading statistics.
-    Stats,
-}
-
+/// Devices a free account can have signed in at once.
 pub const FREE_DEVICE_LIMIT: usize = 2;
 
-/// Public half of the project's entitlement signing key.
-/// TODO(M9): replace this placeholder with the real key before the first release that gates.
-pub const ENTITLEMENT_PUBLIC_KEY: [u8; 32] = [0; 32];
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum EntitlementError {
-    #[error("malformed entitlement")]
-    Malformed,
-    #[error("entitlement signature is not valid")]
-    BadSignature,
-    #[error("entitlement has expired")]
-    Expired,
+/// Supporter features. **Each bit number is permanent.** Keys already issued depend on it, so
+/// never renumber or reuse a bit. To retire a feature, delete its variant and leave its bit unused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Feature {
+    /// Download a whole series at once, and fetch the next book automatically.
+    OfflineSeries = 0,
+    /// More than [`FREE_DEVICE_LIMIT`] devices signed in at once.
+    UnlimitedDevices = 1,
+    /// Desktop app serves its offline cache to TVs and speakers over DLNA.
+    DlnaCast = 2,
+    /// Extra colour themes and app icons.
+    Themes = 3,
+    /// Reading and listening statistics.
+    Stats = 4,
+    /// Sleep timer extras: end of chapter, shake to extend, fade out.
+    SleepTimerPlus = 5,
+    /// Reader typography: custom fonts, margins, line spacing, hyphenation.
+    ReaderTypography = 6,
+    /// Audio enhancements: volume boost, skip silence, equaliser.
+    AudioEnhancements = 7,
+    /// Android Auto and CarPlay.
+    CarMode = 8,
+    /// Home-screen widgets and lock-screen controls beyond the system default.
+    HomeWidgets = 9,
+    /// Smart shelves: saved searches and automatic collections.
+    SmartShelves = 10,
 }
 
-#[derive(Debug, Deserialize)]
-struct Payload {
-    sub: String,
-    #[serde(default)]
-    features: Vec<Feature>,
-    exp: u64,
+impl Feature {
+    pub const ALL: &[Feature] = &[
+        Feature::OfflineSeries,
+        Feature::UnlimitedDevices,
+        Feature::DlnaCast,
+        Feature::Themes,
+        Feature::Stats,
+        Feature::SleepTimerPlus,
+        Feature::ReaderTypography,
+        Feature::AudioEnhancements,
+        Feature::CarMode,
+        Feature::HomeWidgets,
+        Feature::SmartShelves,
+    ];
+
+    /// This feature's bit in a licence mask (0–127).
+    pub const fn bit(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn mask(self) -> u128 {
+        1u128 << self.bit()
+    }
+
+    /// Stable name used by the licence tool and in settings files.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Feature::OfflineSeries => "offline_series",
+            Feature::UnlimitedDevices => "unlimited_devices",
+            Feature::DlnaCast => "dlna_cast",
+            Feature::Themes => "themes",
+            Feature::Stats => "stats",
+            Feature::SleepTimerPlus => "sleep_timer_plus",
+            Feature::ReaderTypography => "reader_typography",
+            Feature::AudioEnhancements => "audio_enhancements",
+            Feature::CarMode => "car_mode",
+            Feature::HomeWidgets => "home_widgets",
+            Feature::SmartShelves => "smart_shelves",
+        }
+    }
+
+    /// Name shown to the user.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Feature::OfflineSeries => "Download whole series",
+            Feature::UnlimitedDevices => "Unlimited devices",
+            Feature::DlnaCast => "Cast to TVs (DLNA)",
+            Feature::Themes => "Themes",
+            Feature::Stats => "Reading and listening stats",
+            Feature::SleepTimerPlus => "Sleep timer extras",
+            Feature::ReaderTypography => "Reader typography",
+            Feature::AudioEnhancements => "Audio enhancements",
+            Feature::CarMode => "Android Auto and CarPlay",
+            Feature::HomeWidgets => "Widgets",
+            Feature::SmartShelves => "Smart shelves",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Feature> {
+        Self::ALL.iter().copied().find(|f| f.id() == id)
+    }
+
+    /// Mask with every feature known to this build.
+    pub fn all_known_mask() -> u128 {
+        Self::ALL.iter().fold(0, |m, f| m | f.mask())
+    }
 }
 
-/// What the signed-in user is entitled to.
+/// A feature the user hasn't unlocked. Its `Display` text is ready to show in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{} is a supporter feature. Sponsor EchoBook to unlock it: {SPONSOR_URL}", .0.title())]
+pub struct Locked(pub Feature);
+
+/// What the signed-in user may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Entitlements {
-    pub user: Option<String>,
-    features: BTreeSet<Feature>,
+    mask: u128,
+    /// Last valid day of the licence (days since the epoch), if it expires.
+    pub expires: Option<u32>,
 }
 
 impl Entitlements {
@@ -69,35 +136,57 @@ impl Entitlements {
         Self::default()
     }
 
-    /// Check a token against `key` at time `now` (unix seconds).
-    pub fn verify(token: &str, key: &[u8; 32], now: u64) -> Result<Self, EntitlementError> {
-        let (payload_b64, sig_b64) = token.split_once('.').ok_or(EntitlementError::Malformed)?;
-        let payload = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|_| EntitlementError::Malformed)?;
-        let sig: [u8; 64] = URL_SAFE_NO_PAD
-            .decode(sig_b64)
-            .ok()
-            .and_then(|s| s.try_into().ok())
-            .ok_or(EntitlementError::Malformed)?;
-        let key = VerifyingKey::from_bytes(key).map_err(|_| EntitlementError::BadSignature)?;
-        key.verify_strict(&payload, &Signature::from_bytes(&sig))
-            .map_err(|_| EntitlementError::BadSignature)?;
-        let payload: Payload =
-            serde_json::from_slice(&payload).map_err(|_| EntitlementError::Malformed)?;
-        if payload.exp <= now {
-            return Err(EntitlementError::Expired);
-        }
+    /// Unlock features from a licence key, checked against the signed-in account's email.
+    pub fn from_license(
+        key: &str,
+        email: &str,
+        public_key: &[u8; 32],
+        today: u32,
+    ) -> Result<Self, LicenseError> {
+        let license = License::parse(key)?;
+        license.verify(email, public_key, today)?;
         Ok(Self {
-            user: Some(payload.sub),
-            features: payload.features.into_iter().collect(),
+            mask: license.mask,
+            expires: license.expires,
         })
     }
 
-    pub fn allows(&self, feature: Feature) -> bool {
-        self.features.contains(&feature)
+    /// Like [`Entitlements::from_license`] with the built-in public key and today's date. Falls
+    /// back to the free tier (with the reason) rather than failing.
+    pub fn from_license_or_free(key: Option<&str>, email: &str) -> (Self, Option<LicenseError>) {
+        match key.map(|k| {
+            Self::from_license(k, email, &crate::license::PUBLIC_KEY, crate::date::today())
+        }) {
+            Some(Ok(e)) => (e, None),
+            Some(Err(err)) => (Self::free(), Some(err)),
+            None => (Self::free(), None),
+        }
     }
 
+    pub fn is_supporter(&self) -> bool {
+        self.mask & Feature::all_known_mask() != 0
+    }
+
+    pub fn allows(&self, feature: Feature) -> bool {
+        self.mask & feature.mask() != 0
+    }
+
+    /// The guard: call before starting a supporter feature.
+    ///
+    /// ```
+    /// use echobook_core::features::{Entitlements, Feature};
+    /// let err = Entitlements::free().guard(Feature::OfflineSeries).unwrap_err();
+    /// assert!(err.to_string().contains("github.com/sponsors"));
+    /// ```
+    pub fn guard(&self, feature: Feature) -> Result<(), Locked> {
+        if self.allows(feature) {
+            Ok(())
+        } else {
+            Err(Locked(feature))
+        }
+    }
+
+    /// `None` means no limit.
     pub fn device_limit(&self) -> Option<usize> {
         (!self.allows(Feature::UnlimitedDevices)).then_some(FREE_DEVICE_LIMIT)
     }
@@ -105,73 +194,97 @@ impl Entitlements {
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::{Signer, SigningKey};
-
     use super::*;
 
     const SECRET: [u8; 32] = [7; 32];
 
-    fn token(payload: &str, signer: &SigningKey) -> String {
-        let sig = signer.sign(payload.as_bytes());
-        format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(payload),
-            URL_SAFE_NO_PAD.encode(sig.to_bytes())
-        )
-    }
-
-    fn public() -> [u8; 32] {
-        SigningKey::from_bytes(&SECRET).verifying_key().to_bytes()
+    #[test]
+    fn bits_are_permanent() {
+        // Issued keys depend on these numbers. This test must never be edited except to add
+        // a new line for a new feature.
+        let expected = [
+            (Feature::OfflineSeries, 0),
+            (Feature::UnlimitedDevices, 1),
+            (Feature::DlnaCast, 2),
+            (Feature::Themes, 3),
+            (Feature::Stats, 4),
+            (Feature::SleepTimerPlus, 5),
+            (Feature::ReaderTypography, 6),
+            (Feature::AudioEnhancements, 7),
+            (Feature::CarMode, 8),
+            (Feature::HomeWidgets, 9),
+            (Feature::SmartShelves, 10),
+        ];
+        assert_eq!(
+            expected.len(),
+            Feature::ALL.len(),
+            "add the new feature here and to ALL"
+        );
+        for (feature, bit) in expected {
+            assert_eq!(feature.bit(), bit, "{feature:?} changed bit");
+        }
     }
 
     #[test]
-    fn free_tier_gates_everything() {
+    fn all_lists_every_variant_once() {
+        // A new variant without an ALL entry fails to compile here.
+        let index = |f: Feature| match f {
+            Feature::OfflineSeries
+            | Feature::UnlimitedDevices
+            | Feature::DlnaCast
+            | Feature::Themes
+            | Feature::Stats
+            | Feature::SleepTimerPlus
+            | Feature::ReaderTypography
+            | Feature::AudioEnhancements
+            | Feature::CarMode
+            | Feature::HomeWidgets
+            | Feature::SmartShelves => f.bit(),
+        };
+        let mut bits: Vec<u8> = Feature::ALL.iter().map(|f| index(*f)).collect();
+        bits.sort_unstable();
+        bits.dedup();
+        assert_eq!(bits.len(), Feature::ALL.len());
+        assert!(bits.iter().all(|b| *b < 128));
+        for f in Feature::ALL {
+            assert_eq!(Feature::from_id(f.id()), Some(*f));
+        }
+    }
+
+    #[test]
+    fn free_tier_is_guarded() {
         let free = Entitlements::free();
-        assert!(!free.allows(Feature::OfflineSeries));
+        assert!(!free.is_supporter());
+        for f in Feature::ALL {
+            assert_eq!(free.guard(*f), Err(Locked(*f)));
+        }
         assert_eq!(free.device_limit(), Some(FREE_DEVICE_LIMIT));
     }
 
     #[test]
-    fn valid_token_unlocks_listed_features() {
-        let t = token(
-            r#"{"sub":"u1","features":["offline_series","unlimited_devices"],"exp":2000}"#,
-            &SigningKey::from_bytes(&SECRET),
-        );
-        let e = Entitlements::verify(&t, &public(), 1000).unwrap();
-        assert!(e.allows(Feature::OfflineSeries));
-        assert!(!e.allows(Feature::DlnaCast));
+    fn licence_unlocks_only_its_bits() {
+        let public = crate::license::public_key_for(&SECRET);
+        let mask = Feature::OfflineSeries.mask() | Feature::UnlimitedDevices.mask();
+        let key = License::issue(&SECRET, "s@example.com", mask, None).to_key_string();
+        let e = Entitlements::from_license(&key, "S@example.com", &public, 0).unwrap();
+        assert!(e.is_supporter());
+        assert_eq!(e.guard(Feature::OfflineSeries), Ok(()));
+        assert_eq!(e.guard(Feature::Themes), Err(Locked(Feature::Themes)));
         assert_eq!(e.device_limit(), None);
     }
 
     #[test]
-    fn expired_token_rejected() {
-        let t = token(
-            r#"{"sub":"u1","features":[],"exp":10}"#,
-            &SigningKey::from_bytes(&SECRET),
-        );
-        assert_eq!(
-            Entitlements::verify(&t, &public(), 11),
-            Err(EntitlementError::Expired)
-        );
+    fn unknown_future_bits_are_ignored() {
+        let public = crate::license::public_key_for(&SECRET);
+        let key = License::issue(&SECRET, "s@example.com", 1 << 127, None).to_key_string();
+        let e = Entitlements::from_license(&key, "s@example.com", &public, 0).unwrap();
+        assert!(!e.is_supporter());
     }
 
     #[test]
-    fn forged_token_rejected() {
-        let t = token(
-            r#"{"sub":"u1","features":["themes"],"exp":2000}"#,
-            &SigningKey::from_bytes(&[9; 32]),
-        );
-        assert_eq!(
-            Entitlements::verify(&t, &public(), 1000),
-            Err(EntitlementError::BadSignature)
-        );
-    }
-
-    #[test]
-    fn garbage_rejected() {
-        assert_eq!(
-            Entitlements::verify("nope", &public(), 0),
-            Err(EntitlementError::Malformed)
-        );
+    fn bad_key_falls_back_to_free() {
+        let (e, err) = Entitlements::from_license_or_free(Some("nonsense"), "a@example.com");
+        assert_eq!(e, Entitlements::free());
+        assert_eq!(err, Some(LicenseError::Malformed));
     }
 }

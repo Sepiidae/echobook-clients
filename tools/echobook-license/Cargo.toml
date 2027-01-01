@@ -1,0 +1,14 @@
+[package]
+name = "echobook-license"
+description = "Maintainer tool: create the signing key and issue EchoBook licence keys for sponsors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+echobook-core = { workspace = true, features = ["issuer"] }
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.4"
+data-encoding = "2"
