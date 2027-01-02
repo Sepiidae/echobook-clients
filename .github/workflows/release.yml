@@ -98,7 +98,7 @@ jobs:
             printf 'Release notes are being written. Changes: https://github.com/%s/commits/%s\n' "$GH_REPO" "$RELEASE_TAG" > release-notes.md
           fi
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: out/*
           body_path: release-notes.md
