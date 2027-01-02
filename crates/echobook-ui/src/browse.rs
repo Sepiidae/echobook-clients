@@ -936,6 +936,12 @@ impl ItemView {
         action
     }
 
+    /// Whether the highlights and bookmarks have been asked for and answered (for tests).
+    #[cfg(test)]
+    pub fn annotations_loaded(&self) -> bool {
+        matches!(self.annotations, Loadable::Ready(_) | Loadable::Failed(_))
+    }
+
     /// Highlights and ebook bookmarks, from any device, each with a button that opens the
     /// reader there. Hidden when the server doesn't keep them.
     fn annotations_list(&self, ui: &mut Ui) -> Option<BrowseAction> {
