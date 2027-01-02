@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use echobook_core::source::{
-    Bookmark, Browse, Group, ItemDetail, ItemKind, ItemSummary, Library, LibrarySource, Page,
-    SearchResults,
+    Annotation, Bookmark, Browse, Group, ItemDetail, ItemKind, ItemSummary, Library, LibrarySource,
+    Page, Place, SearchResults,
 };
 use echobook_core::task::Task;
 use echobook_core::{Error, Result};
@@ -41,6 +41,8 @@ pub(crate) enum BrowseAction {
     Download(Box<ItemDetail>),
     /// Delete the offline copy of this book (by item id).
     RemoveDownload(String),
+    /// Download the ebook if needed, and open it at a bookmark or highlight.
+    ReadAt(Box<ItemDetail>, Place),
 }
 
 /// Which of this account's books are on the device, or on their way.
@@ -657,6 +659,10 @@ pub(crate) struct ItemView {
     pub summary: ItemSummary,
     pub detail: Loadable<ItemDetail>,
     bookmarks: Loadable<Vec<Bookmark>>,
+    /// Bookmarks and highlights with a place in the ebook, from any device.
+    annotations: Loadable<Vec<Annotation>>,
+    /// A fresh copy of the details (progress changed elsewhere), shown once it arrives.
+    refresh: Option<Task<Result<ItemDetail>>>,
     removing: Option<Task<Result<()>>>,
     bookmark_error: Option<String>,
 }
@@ -668,13 +674,20 @@ impl ItemView {
         detail.start(ctx, move || s.item(&id));
         let mut bookmarks = Loadable::Idle;
         if summary.kind.has_audio() {
-            let (s, id) = (source, summary.id.clone());
+            let (s, id) = (source.clone(), summary.id.clone());
             bookmarks.start(ctx, move || s.bookmarks(&id));
+        }
+        let mut annotations = Loadable::Idle;
+        if summary.kind.has_ebook() {
+            let (s, id) = (source, summary.id.clone());
+            annotations.start(ctx, move || s.annotations(&id));
         }
         Self {
             summary,
             detail,
             bookmarks,
+            annotations,
+            refresh: None,
             removing: None,
             bookmark_error: None,
         }
@@ -683,6 +696,17 @@ impl ItemView {
     fn poll(&mut self) -> bool {
         let mut ended = self.detail.poll();
         ended |= self.bookmarks.poll();
+        ended |= self.annotations.poll();
+        if let Some(task) = &mut self.refresh
+            && let Some(result) = task.poll()
+        {
+            self.refresh = None;
+            match result {
+                Ok(d) => self.detail = Loadable::Ready(d),
+                Err(Error::SignInRequired) => ended = true,
+                Err(_) => {}
+            }
+        }
         if let Some(task) = &mut self.removing
             && let Some(result) = task.poll()
         {
@@ -694,6 +718,24 @@ impl ItemView {
             }
         }
         ended
+    }
+
+    /// Something about this book changed on another device: fetch its progress, bookmarks and
+    /// highlights again, keeping what is shown until the new copies arrive.
+    pub fn reload(&mut self, ctx: &egui::Context, source: &Arc<dyn LibrarySource>) {
+        let (s, id) = (source.clone(), self.summary.id.clone());
+        let ctx2 = ctx.clone();
+        self.refresh = Some(Task::spawn(
+            move || ctx2.request_repaint(),
+            move || s.item(&id),
+        ));
+        if self.summary.kind.has_audio() {
+            self.reload_bookmarks(ctx, source);
+        }
+        if self.summary.kind.has_ebook() {
+            let (s, id) = (source.clone(), self.summary.id.clone());
+            self.annotations.start(ctx, move || s.annotations(&id));
+        }
     }
 
     /// Reload the bookmarks (after one was added elsewhere).
@@ -811,6 +853,10 @@ impl ItemView {
             }
         }
 
+        if let Some(a) = self.annotations_list(ui) {
+            action = Some(a);
+        }
+
         let bookmarks_supported =
             !matches!(self.bookmarks, Loadable::Failed(Error::Unsupported(_)));
         if self.summary.kind.has_audio() && bookmarks_supported {
@@ -860,6 +906,52 @@ impl ItemView {
                 self.removing = Some(spawn(ui, move || s.remove_bookmark(&id, t)));
             }
         }
+        action
+    }
+
+    /// Highlights and ebook bookmarks, from any device, each with a button that opens the
+    /// reader there. Hidden when the server doesn't keep them.
+    fn annotations_list(&self, ui: &mut Ui) -> Option<BrowseAction> {
+        let list = match &self.annotations {
+            Loadable::Ready(list) => list,
+            _ => return None,
+        };
+        let shown: Vec<&Annotation> = list
+            .iter()
+            .filter(|a| matches!(a.place, Some(Place::Epub { .. } | Place::Page(_))))
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let detail = self.detail.ready();
+        let mut action = None;
+        ui.collapsing(
+            format!("Highlights and bookmarks ({})", shown.len()),
+            |ui| {
+                for a in shown {
+                    card(ui, |ui| {
+                        let kind = if a.highlight { "Highlight" } else { "Bookmark" };
+                        let place = a.place.as_ref().map(describe_place).unwrap_or_default();
+                        ui.label(RichText::new(format!("{kind} · {place}")).weak());
+                        if let Some(t) = &a.text {
+                            ui.label(RichText::new(format!("“{t}”")).italics());
+                        }
+                        if let Some(n) = &a.note {
+                            ui.label(n);
+                        }
+                        if let (Some(d), Some(p)) = (detail, &a.place)
+                            && d.ebook.is_some()
+                            && ui
+                                .button("📖 Open here")
+                                .on_hover_text(format!("Read from this {}", kind.to_lowercase()))
+                                .clicked()
+                        {
+                            action = Some(BrowseAction::ReadAt(Box::new(d.clone()), p.clone()));
+                        }
+                    });
+                }
+            },
+        );
         action
     }
 
@@ -929,6 +1021,23 @@ impl ItemView {
             }
         }
         action
+    }
+}
+
+/// "Chapter 3, 40%", "Page 12".
+fn describe_place(p: &Place) -> String {
+    match p {
+        Place::Epub {
+            spine, progression, ..
+        } => {
+            let chapter = spine.map_or("In the book".to_string(), |s| format!("Chapter {}", s + 1));
+            match progression {
+                Some(f) => format!("{chapter}, {}%", (f * 100.0).round()),
+                None => chapter,
+            }
+        }
+        Place::Page(page) => format!("Page {}", page + 1),
+        Place::Audio(secs) => clock((secs * 1000.0) as u64),
     }
 }
 

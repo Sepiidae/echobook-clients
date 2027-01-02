@@ -28,6 +28,7 @@ pub mod recents;
 pub mod secret;
 pub mod source;
 pub mod store;
+pub mod sync;
 pub mod task;
 
 pub use error::{Error, Result};

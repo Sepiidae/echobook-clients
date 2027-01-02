@@ -152,10 +152,20 @@ pub fn visuals(dark: bool) -> Visuals {
     v
 }
 
+/// egui's setting for the app theme chosen in Settings.
+pub fn preference(theme: echobook_core::recents::AppTheme) -> egui::ThemePreference {
+    use echobook_core::recents::AppTheme;
+    match theme {
+        AppTheme::System => egui::ThemePreference::System,
+        AppTheme::Light => egui::ThemePreference::Light,
+        AppTheme::Dark => egui::ThemePreference::Dark,
+    }
+}
+
 /// Apply Material visuals and spacing to both of egui's themes, so either keeps the Material
 /// look.
 pub fn install(ctx: &egui::Context) {
-    // Dark by default, like the web app; Settings → Appearance switches to light or the system's.
+    // Dark until the saved choice is applied (`EchoBookUi` does, on its first frame).
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Light, visuals(false));
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true));

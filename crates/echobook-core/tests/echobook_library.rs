@@ -460,3 +460,150 @@ fn continue_shelf_and_bookmarks() {
     source.remove_bookmark(BOOK, 15.0).unwrap();
     delete.assert();
 }
+
+fn bookmark_json(
+    id: &str,
+    kind: &str,
+    locator: serde_json::Value,
+    updated: &str,
+) -> serde_json::Value {
+    json!({"id": id, "book_id": BOOK, "kind": kind, "file_id": EPUB, "locator": locator,
+           "end_locator": null, "text": if kind == "highlight" { json!("Breq waited") } else { json!(null) },
+           "note": "mine", "color": "yellow", "created_at": "2027-01-01T10:00:00Z",
+           "updated_at": updated, "deleted": false, "deleted_at": null})
+}
+
+#[test]
+fn highlights_and_ebook_bookmarks_from_the_web() {
+    use echobook_core::source::Place;
+    let mut server = Server::new();
+    let source = signed_in(&mut server);
+    server
+        .mock("GET", format!("/api/v1/books/{BOOK}/bookmarks").as_str())
+        .with_header("content-type", "application/json")
+        .with_body(
+            json!([
+                bookmark_json(
+                    "5b0c3c38-0000-4000-8000-0000000000e1",
+                    "highlight",
+                    json!({"type": "epub", "href": "OEBPS/ch2.xhtml", "progression": 0.5}),
+                    "2027-01-01T10:00:00Z"
+                ),
+                bookmark_json(
+                    "5b0c3c38-0000-4000-8000-0000000000e2",
+                    "bookmark",
+                    json!({"type": "epub", "spine": 3, "char": 120}),
+                    "2027-01-01T10:00:00Z"
+                ),
+                bookmark_json(
+                    "5b0c3c38-0000-4000-8000-0000000000e3",
+                    "bookmark",
+                    json!({"type": "comic", "page": 7}),
+                    "2027-01-01T10:00:00Z"
+                ),
+            ])
+            .to_string(),
+        )
+        .create();
+    let list = source.annotations(BOOK).unwrap();
+    assert_eq!(list.len(), 3);
+    assert!(list[0].highlight);
+    assert_eq!(list[0].text.as_deref(), Some("Breq waited"));
+    assert_eq!(
+        list[0].place,
+        Some(Place::Epub {
+            spine: None,
+            href: Some("OEBPS/ch2.xhtml".into()),
+            offset: None,
+            progression: Some(0.5)
+        })
+    );
+    assert_eq!(
+        list[1].place,
+        Some(Place::Epub {
+            spine: Some(3),
+            href: None,
+            offset: Some(120),
+            progression: None
+        })
+    );
+    assert_eq!(list[2].place, Some(Place::Page(6)));
+}
+
+#[test]
+fn changes_since_follow_the_cursor_page_by_page() {
+    let mut server = Server::new();
+    let source = signed_in(&mut server);
+    let many: Vec<_> = (0..500)
+        .map(|i| {
+            let mut p = progress_json("2027-01-01T10:00:00Z", json!(null));
+            p["book_id"] = json!(format!("5b0c3c38-0000-4000-8000-{i:012}"));
+            p
+        })
+        .collect();
+    let first = server
+        .mock("GET", "/api/v1/me/progress")
+        .match_query(Matcher::Exact("limit=500".into()))
+        .with_header("content-type", "application/json")
+        .with_header("EchoBook-Cursor", "p1")
+        .with_body(json!(many).to_string())
+        .expect(1)
+        .create();
+    let second = server
+        .mock("GET", "/api/v1/me/progress")
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("since".into(), "p1".into()),
+            Matcher::UrlEncoded("limit".into(), "500".into()),
+        ]))
+        .with_header("content-type", "application/json")
+        .with_header("EchoBook-Cursor", "p2")
+        .with_body(json!([progress_json("2027-01-01T10:00:05Z", json!(null))]).to_string())
+        .expect(1)
+        .create();
+    server
+        .mock("GET", "/api/v1/me/bookmarks")
+        .match_query(Matcher::Exact("limit=500".into()))
+        .with_header("content-type", "application/json")
+        .with_header("EchoBook-Cursor", "b1")
+        .with_body(
+            json!([bookmark_json(
+                "5b0c3c38-0000-4000-8000-0000000000e1",
+                "highlight",
+                json!({"type": "epub", "spine": 1}),
+                "2027-01-01T10:00:09Z"
+            )])
+            .to_string(),
+        )
+        .create();
+    let changes = source.changes_since(None).unwrap();
+    first.assert();
+    second.assert();
+    assert_eq!(changes.progress.len(), 501);
+    assert_eq!(changes.annotations.len(), 1);
+    assert_eq!(changes.annotations[0].updated_ms, 1_798_797_609_000);
+
+    // The next sync sends both cursors back; the lagging one repeats a change, which the
+    // sync store passes on only once.
+    let cursor = changes.cursor.clone().unwrap();
+    let mut store = echobook_core::sync::SyncStore::in_memory();
+    let applied = store.apply("acc", changes).unwrap();
+    assert_eq!(applied.progress.len(), 501);
+    server
+        .mock("GET", "/api/v1/me/progress")
+        .match_query(Matcher::UrlEncoded("since".into(), "p2".into()))
+        .with_header("content-type", "application/json")
+        .with_header("EchoBook-Cursor", "p3")
+        .with_body(json!([progress_json("2027-01-01T10:00:05Z", json!(null))]).to_string())
+        .create();
+    server
+        .mock("GET", "/api/v1/me/bookmarks")
+        .match_query(Matcher::UrlEncoded("since".into(), "b1".into()))
+        .with_header("content-type", "application/json")
+        .with_header("EchoBook-Cursor", "b2")
+        .with_body("[]")
+        .create();
+    let again = source.changes_since(Some(&cursor)).unwrap();
+    assert_eq!(again.progress.len(), 1);
+    assert!(store.apply("acc", again).unwrap().is_empty());
+    assert!(store.cursor("acc").unwrap().contains("p3"));
+}

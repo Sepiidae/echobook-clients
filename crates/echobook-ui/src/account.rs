@@ -17,6 +17,7 @@ use echobook_core::source::{
     ServerStatus, SignInStep, SourceKind,
 };
 use echobook_core::store::{MemoryStore, SecretStore, open_secure_store};
+use echobook_core::sync::SyncStore;
 use echobook_core::task::Task;
 use echobook_core::{Error, Result, Secret};
 use egui::{Button, Context, Key, Response, RichText, TextEdit, Ui};
@@ -105,6 +106,8 @@ pub struct Services {
     pub cache_dir: std::path::PathBuf,
     /// Progress not yet sent to a server.
     pub progress: ProgressQueue,
+    /// How far each account has synced the server's changes.
+    pub sync: SyncStore,
 }
 
 impl Services {
@@ -119,6 +122,7 @@ impl Services {
             audio_output: Arc::new(default_output),
             cache_dir: data_dir.join("cache"),
             progress: ProgressQueue::load(data_dir),
+            sync: SyncStore::load(data_dir),
         }
     }
 
@@ -133,6 +137,7 @@ impl Services {
             audio_output: Arc::new(default_output),
             cache_dir: std::env::temp_dir().join(format!("echobook-cache-{}", std::process::id())),
             progress: ProgressQueue::in_memory(),
+            sync: SyncStore::in_memory(),
         }
     }
 }
@@ -778,6 +783,22 @@ impl Connected {
             self.sessions.start(ctx, move || s.sessions());
         }
         ended
+    }
+
+    /// Progress or annotations changed on another device: refresh the continue shelves and the
+    /// open book's page.
+    pub fn changed_elsewhere(&mut self, ctx: &Context, applied: &echobook_core::sync::Applied) {
+        if !applied.progress.is_empty() && !matches!(self.continuing, Loadable::Loading(_)) {
+            let s = self.source.clone();
+            self.continuing
+                .start(ctx, move || s.continue_items(CONTINUE_SHELF));
+        }
+        if let Some(view) = &mut self.open
+            && let Some(item) = view.item_mut()
+            && applied.touches(&item.summary.id)
+        {
+            item.reload(ctx, &self.source);
+        }
     }
 
     fn reload_libraries(&mut self, ctx: &Context) {
