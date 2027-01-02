@@ -63,13 +63,12 @@ fn kind_of(card: &recents::ContinueBook) -> ItemKind {
 /// Listening and reading progress from a server's record, showing only what applies.
 fn server_bars(c: &ContinueItem) -> Bars {
     let p = &c.progress;
-    let listened = (c.item.kind.has_audio() && p.current_secs > 0.0).then(|| {
-        if p.duration_secs > 0.0 {
-            (p.current_secs / p.duration_secs) as f32
-        } else {
-            p.progress as f32
-        }
-    });
+    let fraction = if p.duration_secs > 0.0 {
+        (p.current_secs / p.duration_secs) as f32
+    } else {
+        p.progress as f32
+    };
+    let listened = (c.item.kind.has_audio() && p.current_secs > 0.0).then_some(fraction);
     let read = p.ebook_progress.filter(|e| *e > 0.0).map(|e| e as f32);
     if listened.is_none() && read.is_none() {
         // A server that keeps one number for the book.
