@@ -1,8 +1,8 @@
 name: Release
 
 # Runs when a person pushes a v<version> tag. Builds the desktop app for each platform and the
-# Android library, and attaches them to a GitHub release.
-# Installers (MSI, dmg, deb, rpm), the Velopack update feed and the signed APK/AAB and iOS builds
+# signed Android APK, and attaches them to a GitHub release.
+# Installers (MSI, dmg, deb, rpm), the Velopack update feed and the AAB and iOS builds
 # come in milestones M5 to M7. Tag only after asking the maintainer.
 
 on:
@@ -53,23 +53,52 @@ jobs:
           path: echobook-desktop-*.zip
 
   android:
+    # Release-signed APK. The signing secrets live in the protected "release" environment;
+    # the maintainer creates the keystore and sets them (docs: apps.md, install section).
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        run: |
+          toml=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "${GITHUB_REF_NAME#v}" = "$toml" ] || { echo "::error::tag $GITHUB_REF_NAME != Cargo.toml $toml"; exit 1; }
+      - name: Check the signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v is not set. Add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS as secrets of the protected 'release' environment. Release APKs are never signed with the debug key."
+              exit 1
+            fi
+          done
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release
       - run: cargo install --locked cargo-ndk
-      - run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          cargo ndk -t arm64-v8a -P 26 rustc --release -p echobook-mobile --lib --locked --crate-type cdylib
-          mkdir -p jniLibs/arm64-v8a
-          cp target/aarch64-linux-android/release/libechobook_mobile.so jniLibs/arm64-v8a/
-          zip -r echobook-mobile-${GITHUB_REF_NAME}-android-jnilibs.zip jniLibs
+      - name: Build and sign the APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" CARGO_FLAGS=--locked
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+          (umask 077; printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE")
+          packaging/android/build-apk.sh
+          rm -f "$ANDROID_KEYSTORE"
+          mkdir -p apk
+          cp dist/echobook-android-arm64.apk "apk/echobook-android-${GITHUB_REF_NAME#v}-arm64.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: android
-          path: echobook-mobile-*.zip
+          path: apk/*.apk
 
   release:
     needs: [desktop, android]

@@ -145,7 +145,13 @@ adb install -r dist/echobook-android-arm64-debug.apk
 adb logcat -s EchoBook                          # the app's log (Rust log records and stderr)
 ```
 
-Without `ANDROID_KEYSTORE`/`ANDROID_KEYSTORE_PASSWORD` it is signed with the debug key. `--debug`
+Without `ANDROID_KEYSTORE`/`ANDROID_KEYSTORE_PASSWORD` it is signed with the debug key.
+Release builds (no `--debug`) are made by the release workflow, which signs with the keystore from
+the protected `release` environment secrets `ANDROID_KEYSTORE_BASE64` (the keystore, base64),
+`ANDROID_KEYSTORE_PASSWORD` and `ANDROID_KEY_ALIAS`, and fails if any is missing. The maintainer
+creates the keystore and keeps a backup: losing it means users can't update over existing installs.
+The versionCode is `major*10000 + minor*100 + patch`, so newer versions install over older ones.
+The release asset is `echobook-android-<version>-arm64.apk`, listed in `SHA256SUMS`. `--debug`
 builds are debuggable (`adb shell run-as com.sepiidae.echobook`) and keep the screen on while the
 app is in front.
 
