@@ -693,3 +693,51 @@ fn live_server() {
         source.close_playback(&s.id, None).unwrap();
     }
 }
+
+#[test]
+fn continue_shelf_and_hiding_from_it() {
+    let mut server = Server::new();
+    let _refresh = refresh_mock(&mut server, "acc-1");
+    let progress = |id: &str, t: f64, update: i64, hidden: bool, finished: bool| {
+        json!({"libraryItemId": id, "duration": 100.0, "progress": t / 100.0,
+               "currentTime": t, "isFinished": finished, "ebookProgress": null,
+               "lastUpdate": update, "hideFromContinueListening": hidden})
+    };
+    server
+        .mock("GET", "/api/me")
+        .with_body(
+            json!({"id": "usr_1", "username": "ann", "bookmarks": [], "mediaProgress": [
+                progress("li_old", 10.0, 1_000, false, false),
+                progress("li_new", 42.0, 3_000, false, false),
+                progress("li_hidden", 5.0, 2_000, true, false),
+                progress("li_done", 100.0, 2_500, false, true),
+            ]})
+            .to_string(),
+        )
+        .create();
+    server
+        .mock("GET", "/api/me/items-in-progress")
+        .match_query(Matcher::Any)
+        .with_body(
+            json!({"libraryItems": [book_item("li_old", "Old"), book_item("li_new", "New"),
+                                    book_item("li_hidden", "Hidden")]})
+            .to_string(),
+        )
+        .create();
+    let hide = server
+        .mock(
+            "GET",
+            "/api/me/progress/li_new/remove-from-continue-listening",
+        )
+        .with_body(json!({"id": "usr_1"}).to_string())
+        .expect(1)
+        .create();
+    let (source, _) = signed_in(&server);
+    let items = source.continue_items(20).unwrap();
+    let ids: Vec<_> = items.iter().map(|c| c.item.id.as_str()).collect();
+    assert_eq!(ids, ["li_new", "li_old"]);
+    assert_eq!(items[0].progress.current_secs, 42.0);
+    assert_eq!(items[0].item.title, "New");
+    source.hide_from_continue("li_new").unwrap();
+    hide.assert();
+}

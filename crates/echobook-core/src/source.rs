@@ -556,6 +556,13 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
         Err(Error::Unsupported("a continue shelf yet"))
     }
 
+    /// Take a book off the Continue shelf, on every device, until there is newer progress on
+    /// it. Servers that can't do this return [`Error::Unsupported`]; the app then hides the
+    /// book on this device only.
+    fn hide_from_continue(&self, _item_id: &str) -> Result<()> {
+        Err(Error::Unsupported("hiding books from Continue yet"))
+    }
+
     /// The books added to a library most recently, newest first.
     fn recent_items(&self, _library_id: &str, _limit: usize) -> Result<Vec<ItemSummary>> {
         Err(Error::Unsupported("listing recently added books yet"))

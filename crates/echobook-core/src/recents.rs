@@ -69,6 +69,13 @@ pub struct RecentItem {
     /// Compared with the server's progress: the latest update wins.
     #[serde(default)]
     pub changed_ms: Option<i64>,
+    /// How far through the text (or pages) the reader is, 0–1, when known.
+    #[serde(default)]
+    pub read_progress: Option<f32>,
+    /// How far through the audio (an audiobook, or an ebook's narration) the listener is, 0–1,
+    /// when known.
+    #[serde(default)]
+    pub listen_progress: Option<f32>,
 }
 
 /// A downloaded copy's book on a server.
@@ -93,8 +100,84 @@ impl RecentItem {
             alignment: None,
             remote: None,
             changed_ms: None,
+            read_progress: None,
+            listen_progress: None,
         }
     }
+
+    /// Whether this is something to listen to, something to read, or (an ebook with its
+    /// narration) both.
+    pub fn listens(&self) -> bool {
+        self.kind == ItemKind::Audio || !self.audio.is_empty()
+    }
+
+    pub fn reads(&self) -> bool {
+        self.kind != ItemKind::Audio
+    }
+}
+
+/// One book on the Continue shelf: every recent item that is the same book (the audiobook and
+/// the ebook of one server item), the most recently opened first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinueBook {
+    /// Indices into [`Recents::list`], newest first; never empty.
+    pub items: Vec<usize>,
+    pub title: String,
+    pub author: Option<String>,
+    pub remote: Option<RemoteLink>,
+    pub listen_progress: Option<f32>,
+    pub read_progress: Option<f32>,
+    pub listens: bool,
+    pub reads: bool,
+}
+
+/// The recent items grouped into books, most recently opened first. Items that name the same
+/// server book go together; other files are books of their own.
+pub fn continue_books(items: &[RecentItem]) -> Vec<ContinueBook> {
+    let mut books: Vec<ContinueBook> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let same = item
+            .remote
+            .as_ref()
+            .and_then(|link| books.iter_mut().find(|b| b.remote.as_ref() == Some(link)));
+        let book = match same {
+            Some(book) => {
+                book.items.push(i);
+                book
+            }
+            None => {
+                books.push(ContinueBook {
+                    items: vec![i],
+                    title: item.title.clone(),
+                    author: item.author.clone(),
+                    remote: item.remote.clone(),
+                    listen_progress: None,
+                    read_progress: None,
+                    listens: false,
+                    reads: false,
+                });
+                books.last_mut().expect("just pushed")
+            }
+        };
+        // The newest item's progress wins; older ones only fill gaps.
+        book.listens |= item.listens();
+        book.reads |= item.reads();
+        book.listen_progress = book.listen_progress.or(item.listen_progress);
+        book.read_progress = book.read_progress.or(item.read_progress);
+        if book.author.is_none() {
+            book.author = item.author.clone();
+        }
+    }
+    books
+}
+
+/// A book taken off the Continue shelf on this device, until newer progress arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hidden {
+    pub account: String,
+    pub item_id: String,
+    /// When it was hidden, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
 }
 
 fn now_secs() -> u64 {
@@ -201,6 +284,8 @@ struct Data {
     items: Vec<RecentItem>,
     #[serde(default)]
     reader: ReaderPrefs,
+    #[serde(default)]
+    hidden: Vec<Hidden>,
 }
 
 /// The recent items, newest first.
@@ -253,6 +338,8 @@ impl Recents {
             item.alignment = item.alignment.or(old.alignment);
             item.remote = item.remote.or(old.remote);
             item.changed_ms = item.changed_ms.or(old.changed_ms);
+            item.read_progress = item.read_progress.or(old.read_progress);
+            item.listen_progress = item.listen_progress.or(old.listen_progress);
         }
         item.opened_at = item.opened_at.max(now_secs());
         self.data.items.insert(0, item);
@@ -280,6 +367,56 @@ impl Recents {
             return Ok(());
         }
         self.data.reader = prefs;
+        self.save()
+    }
+
+    /// Take a server book off the Continue shelf (see [`Recents::is_hidden`]).
+    pub fn hide(&mut self, account: &str, item_id: &str, at_ms: i64) -> Result<()> {
+        self.data
+            .hidden
+            .retain(|h| !(h.account == account && h.item_id == item_id));
+        self.data.hidden.push(Hidden {
+            account: account.into(),
+            item_id: item_id.into(),
+            at_ms,
+        });
+        self.save()
+    }
+
+    /// Put a hidden book back (undo).
+    pub fn unhide(&mut self, account: &str, item_id: &str) -> Result<()> {
+        let before = self.data.hidden.len();
+        self.data
+            .hidden
+            .retain(|h| !(h.account == account && h.item_id == item_id));
+        if self.data.hidden.len() == before {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    /// Whether a server book with progress last changed at `last_update_ms` stays off the
+    /// Continue shelf: it was hidden, and hasn't moved on since.
+    pub fn is_hidden(&self, account: &str, item_id: &str, last_update_ms: i64) -> bool {
+        self.data
+            .hidden
+            .iter()
+            .any(|h| h.account == account && h.item_id == item_id && last_update_ms <= h.at_ms)
+    }
+
+    /// Put items back exactly as they were (undoing a removal), keeping the list newest first.
+    pub fn restore(&mut self, items: Vec<RecentItem>) -> Result<()> {
+        for item in items {
+            self.data.items.retain(|i| i.path != item.path);
+            let at = self
+                .data
+                .items
+                .iter()
+                .position(|i| i.opened_at < item.opened_at)
+                .unwrap_or(self.data.items.len());
+            self.data.items.insert(at, item);
+        }
+        self.data.items.truncate(MAX_RECENTS);
         self.save()
     }
 
@@ -390,5 +527,65 @@ mod tests {
         }
         assert_eq!(r.list().len(), MAX_RECENTS);
         assert_eq!(r.list()[0].title, (MAX_RECENTS + 4).to_string());
+    }
+
+    fn linked(kind: ItemKind, path: &str, id: &str) -> RecentItem {
+        let mut item = RecentItem::new(kind, path.into(), "Ancillary Justice".into());
+        item.remote = Some(RemoteLink {
+            account: "acc".into(),
+            item_id: id.into(),
+        });
+        item
+    }
+
+    #[test]
+    fn a_books_audio_and_ebook_are_one_continue_book() {
+        let mut audio = linked(ItemKind::Audio, "/c/li_1/a.m4b", "li_1");
+        audio.listen_progress = Some(0.42);
+        let mut ebook = linked(ItemKind::Epub, "/c/li_1/b.epub", "li_1");
+        ebook.read_progress = Some(0.17);
+        let other = linked(ItemKind::Epub, "/c/li_2/c.epub", "li_2");
+        let local = RecentItem::new(ItemKind::Comic, "/books/d.cbz".into(), "D".into());
+        let books = continue_books(&[audio, other, ebook, local]);
+        assert_eq!(books.len(), 3);
+        assert_eq!(books[0].items, [0, 2]);
+        assert!(books[0].listens && books[0].reads);
+        assert_eq!(books[0].listen_progress, Some(0.42));
+        assert_eq!(books[0].read_progress, Some(0.17));
+        assert!(!books[1].listens && books[1].reads);
+        assert_eq!(books[2].items, [3]);
+    }
+
+    #[test]
+    fn hidden_books_come_back_with_newer_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut r = Recents::load(dir.path());
+            r.hide("acc", "li_1", 1_000).unwrap();
+        }
+        let mut r = Recents::load(dir.path());
+        assert!(r.is_hidden("acc", "li_1", 900));
+        assert!(r.is_hidden("acc", "li_1", 1_000));
+        assert!(!r.is_hidden("acc", "li_1", 1_001));
+        assert!(!r.is_hidden("other", "li_1", 900));
+        r.unhide("acc", "li_1").unwrap();
+        assert!(!r.is_hidden("acc", "li_1", 900));
+    }
+
+    #[test]
+    fn removed_items_can_be_restored_in_place() {
+        let mut r = Recents::in_memory();
+        let mut a = RecentItem::new(ItemKind::Epub, "/a.epub".into(), "A".into());
+        a.opened_at = 10;
+        let mut b = RecentItem::new(ItemKind::Epub, "/b.epub".into(), "B".into());
+        b.opened_at = 20;
+        r.opened(a).unwrap();
+        r.opened(b).unwrap();
+        let removed = r.list()[1].clone();
+        let opened_at = removed.opened_at;
+        r.remove(&removed.path).unwrap();
+        r.restore(vec![removed]).unwrap();
+        assert_eq!(r.list()[1].path, PathBuf::from("/a.epub"));
+        assert_eq!(r.list()[1].opened_at, opened_at);
     }
 }

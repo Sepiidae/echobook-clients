@@ -12,6 +12,9 @@ pub struct Scheme {
     pub primary_container: Color32,
     pub on_primary_container: Color32,
     pub secondary_container: Color32,
+    /// A second accent, amber beside `primary`'s purple so the two stay apart with colour
+    /// blindness too (the reading bar under the listening one).
+    pub tertiary: Color32,
     pub surface: Color32,
     pub surface_container: Color32,
     pub surface_container_high: Color32,
@@ -28,6 +31,7 @@ pub const LIGHT: Scheme = Scheme {
     primary_container: Color32::from_rgb(0xEA, 0xDD, 0xFF),
     on_primary_container: Color32::from_rgb(0x21, 0x00, 0x5D),
     secondary_container: Color32::from_rgb(0xE8, 0xDE, 0xF8),
+    tertiary: Color32::from_rgb(0x8B, 0x50, 0x00),
     surface: Color32::from_rgb(0xFE, 0xF7, 0xFF),
     surface_container: Color32::from_rgb(0xF3, 0xED, 0xF7),
     surface_container_high: Color32::from_rgb(0xEC, 0xE6, 0xF0),
@@ -44,6 +48,7 @@ pub const DARK: Scheme = Scheme {
     primary_container: Color32::from_rgb(0x4F, 0x37, 0x8B),
     on_primary_container: Color32::from_rgb(0xEA, 0xDD, 0xFF),
     secondary_container: Color32::from_rgb(0x4A, 0x44, 0x58),
+    tertiary: Color32::from_rgb(0xFF, 0xB8, 0x70),
     surface: Color32::from_rgb(0x14, 0x12, 0x18),
     surface_container: Color32::from_rgb(0x21, 0x1F, 0x26),
     surface_container_high: Color32::from_rgb(0x2B, 0x29, 0x30),
@@ -234,6 +239,18 @@ mod tests {
             assert!(contrast(p.muted, p.background) >= 4.5);
             assert!(contrast(p.text, p.highlight) >= 4.5);
             assert!(contrast(p.link, p.highlight) >= 3.0);
+        }
+    }
+
+    /// The listening and reading bars on a cover: each stands out from its track and the strip
+    /// behind it (WCAG's 3:1 for graphics), in both schemes.
+    #[test]
+    fn progress_bars_are_legible() {
+        for s in [&LIGHT, &DARK] {
+            for bar in [s.primary, s.tertiary] {
+                assert!(contrast(bar, s.surface_container_high) >= 3.0);
+                assert!(contrast(bar, s.outline_variant) >= 3.0, "{bar:?}");
+            }
         }
     }
 }

@@ -41,9 +41,9 @@ use crate::error::{Error, Result};
 use crate::meta::{Compatibility, version_at_least};
 use crate::secret::Secret;
 use crate::source::{
-    AccountInfo, Bookmark, Browse, Challenge, ChapterInfo, Group, ItemDetail, ItemKind,
-    ItemSummary, Library, LibrarySource, ListenSync, MediaFile, MediaProgress, Page, PlaySession,
-    ProgressUpdate, SearchResults, ServerStatus, SignInStep, SourceKind,
+    AccountInfo, Bookmark, Browse, Challenge, ChapterInfo, ContinueItem, Group, ItemDetail,
+    ItemKind, ItemSummary, Library, LibrarySource, ListenSync, MediaFile, MediaProgress, Page,
+    PlaySession, ProgressUpdate, SearchResults, ServerStatus, SignInStep, SourceKind,
 };
 use crate::store::SecretStore;
 use models::*;
@@ -827,6 +827,54 @@ impl LibrarySource for AudiobookshelfSource {
                 Ok(Page { items, total })
             }
         }
+    }
+
+    /// Books with progress that isn't finished or hidden from "Continue listening", newest
+    /// first. The progress comes from `/api/me`, the books from `/api/me/items-in-progress`.
+    fn continue_items(&self, limit: usize) -> Result<Vec<ContinueItem>> {
+        let me = self.me()?;
+        let mut progress: Vec<&Progress> = me
+            .media_progress
+            .iter()
+            .filter(|p| {
+                p.episode_id.is_none()
+                    && !p.is_finished
+                    && !p.hide_from_continue_listening
+                    && (p.current_time > 0.0 || p.ebook_progress.is_some_and(|e| e > 0.0))
+            })
+            .collect();
+        if progress.is_empty() {
+            return Ok(Vec::new());
+        }
+        progress.sort_by_key(|p| std::cmp::Reverse(p.last_update));
+        let data: ItemsInProgress = self.get(
+            "api/me/items-in-progress",
+            &[("limit", (limit.max(progress.len())).to_string())],
+        )?;
+        Ok(progress
+            .into_iter()
+            .filter_map(|p| {
+                let item = data
+                    .library_items
+                    .iter()
+                    .find(|i| i.id == p.library_item_id && is_book(i))?;
+                Some(ContinueItem {
+                    item: self.summary(item),
+                    progress: progress_from(p),
+                })
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// ABS's own "Remove from continue listening", which every device sees.
+    fn hide_from_continue(&self, item_id: &str) -> Result<()> {
+        let id = seg(item_id)?;
+        self.send_ignoring::<()>(
+            Method::GET,
+            &format!("api/me/progress/{id}/remove-from-continue-listening"),
+            None,
+        )
     }
 
     fn authors(&self, library_id: &str) -> Result<Vec<Group>> {
