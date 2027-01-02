@@ -32,19 +32,19 @@ metadata editing happen in [echobook-web](https://github.com/Sepiidae/echobook-w
   audiobooks, listening progress), the Calibre content server (browse, search, read), and any
   OPDS 1.2 or 2.0 catalog, which also covers calibre-web. "Detect automatically" works out the
   server type from its address.
-- **EchoBook server:** sign in (with two-factor codes), see your libraries, and see and sign out
-  your devices.
-- **Offline first:** books and audiobooks from a server are cached as you open them, and progress
-  made offline is queued and sent later.
+- **EchoBook server:** sign in (with two-factor codes), then browse your libraries as cover
+  shelves and grids (books, authors, series, search), with a Home page of "Continue listening",
+  "Continue reading" and "Recently added", a book page with chapters and bookmarks, and Read and
+  Listen. Your devices can be listed and signed out. Progress and bookmarks sync with the server
+  once it supports them ([echobook-server#76](https://github.com/Sepiidae/echobook-server/pull/76));
+  until then progress is kept on the device.
+- **Offline first:** download a book from its page to read or listen without a network, and find
+  it under Downloads. Books opened from a server are cached too, and progress made offline is
+  queued and sent later.
 - **Your own files:** open EPUB, CBZ and audio files from your device; they stay under Recent.
 - **Accessible by design:** readable contrast checked by tests (reader text meets WCAG AAA),
-  system, light or dark appearance, labels for screen readers through AccessKit on desktop, and
+  dark (the default), light or system appearance, labels for screen readers through AccessKit on desktop, and
   keyboard control of the reader and player.
-
-**Coming soon**
-
-- Browsing, reading and listening from an EchoBook library, with cover shelves, downloads,
-  progress sync and bookmarks ([#37](https://github.com/Sepiidae/echobook-clients/pull/37)).
 
 **Planned** (see the [plan](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md))
 
