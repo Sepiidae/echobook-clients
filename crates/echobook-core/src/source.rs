@@ -349,6 +349,13 @@ pub struct ListenSync {
     pub duration_secs: f64,
 }
 
+/// A book the user is part way through, for the "Continue" shelf.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinueItem {
+    pub item: ItemSummary,
+    pub progress: MediaProgress,
+}
+
 /// A device signed in to the account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSession {
@@ -498,6 +505,16 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
 
     fn collections(&self, _library_id: &str) -> Result<Vec<Group>> {
         Err(Error::Unsupported("collections yet"))
+    }
+
+    /// Books the user is part way through, in every library, most recently active first.
+    fn continue_items(&self, _limit: usize) -> Result<Vec<ContinueItem>> {
+        Err(Error::Unsupported("a continue shelf yet"))
+    }
+
+    /// The books added to a library most recently, newest first.
+    fn recent_items(&self, _library_id: &str, _limit: usize) -> Result<Vec<ItemSummary>> {
+        Err(Error::Unsupported("listing recently added books yet"))
     }
 
     fn search(&self, _library_id: &str, _query: &str) -> Result<SearchResults> {

@@ -95,6 +95,15 @@ impl Http {
         self.execute(Method::POST, path, bearer, Some(body))
     }
 
+    pub fn put<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: Option<&Secret>,
+        body: &B,
+    ) -> Result<T> {
+        self.execute(Method::PUT, path, bearer, Some(body))
+    }
+
     pub fn delete(&self, path: &str, bearer: Option<&Secret>) -> Result<()> {
         self.execute(Method::DELETE, path, bearer, None::<&()>)
     }
@@ -180,9 +189,15 @@ impl Http {
     /// Send `req`. A successful response is returned unread (for downloads); anything else
     /// becomes an [`Error`].
     pub fn send(&self, req: RequestBuilder) -> Result<Response> {
+        self.send_keeping(req, &[])
+    }
+
+    /// [`Http::send`], but an answer with one of the `keep` statuses (such as a 409 whose body
+    /// says what the server has) is returned unread, like a success.
+    pub fn send_keeping(&self, req: RequestBuilder, keep: &[u16]) -> Result<Response> {
         let resp = req.send().map_err(|e| Error::Network(error_chain(&e)))?;
         let status = resp.status();
-        if status.is_success() {
+        if status.is_success() || keep.contains(&status.as_u16()) {
             return Ok(resp);
         }
         let retry_after = resp

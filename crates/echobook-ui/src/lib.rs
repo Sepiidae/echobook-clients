@@ -12,6 +12,7 @@ pub mod player;
 pub mod readalong;
 pub mod reader;
 mod remote;
+pub mod shelf;
 pub mod theme;
 
 pub use account::{FilePicker, Services};
@@ -142,6 +143,15 @@ pub struct EchoBookUi {
     bookmarking: Option<Task<echobook_core::Result<Bookmark>>>,
     /// A background file picker that is open.
     picking: Option<Task<Vec<PathBuf>>>,
+    /// Books being downloaded for offline use.
+    offline_jobs: Vec<OfflineJob>,
+}
+
+/// A whole book being downloaded to keep on the device.
+struct OfflineJob {
+    account: String,
+    detail: Box<ItemDetail>,
+    fetcher: Arc<echobook_core::download::TrackFetcher>,
 }
 
 impl EchoBookUi {
@@ -174,6 +184,7 @@ impl EchoBookUi {
             last_flush: None,
             bookmarking: None,
             picking: None,
+            offline_jobs: Vec::new(),
         }
     }
 
@@ -555,9 +566,11 @@ impl EchoBookUi {
             return true;
         }
         if let Some(c) = &mut self.connected
-            && c.open.is_some()
+            && let Some(view) = &mut c.open
         {
-            c.open = None;
+            if !view.back() {
+                c.open = None;
+            }
             return true;
         }
         false
@@ -591,6 +604,7 @@ impl EchoBookUi {
             self.start(ctx);
         }
         self.poll_fetching(ctx);
+        self.poll_offline();
         self.flush_progress(ctx);
         if let Some(task) = &mut self.bookmarking
             && let Some(result) = task.poll()
@@ -600,7 +614,7 @@ impl EchoBookUi {
                 Ok(b) => {
                     if let Some(c) = &mut self.connected
                         && let Some(view) = &mut c.open
-                        && let Some(item) = &mut view.item
+                        && let Some(item) = view.item_mut()
                         && item.summary.id == b.item_id
                     {
                         item.reload_bookmarks(ctx, &c.source);
@@ -806,7 +820,13 @@ impl EchoBookUi {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     // set_max_width sets the width: cap it at the screen, or a phone scrolls sideways.
-                    ui.set_max_width(ui.available_width().min(720.0));
+                    // The library's grids use the whole width; text pages stay readable.
+                    let cap = if self.section == Section::Library {
+                        1600.0
+                    } else {
+                        720.0
+                    };
+                    ui.set_max_width(ui.available_width().min(cap));
                     match self.section {
                         Section::Library => self.library(ui),
                         Section::Continue => {
@@ -883,8 +903,9 @@ impl EchoBookUi {
             return;
         }
         let status = self.fetching.as_ref().map(|(_, _, f)| f.describe());
+        let offline = self.offline_state();
         let action = match &mut self.connected {
-            Some(c) => c.home(ui, status.as_deref()),
+            Some(c) => c.home(ui, status.as_deref(), &offline),
             None => None,
         };
         if let Some(action) = action {
@@ -903,6 +924,17 @@ impl EchoBookUi {
         }
         let source = c.source.clone();
         let account = c.saved.store_key.clone();
+        match action {
+            BrowseAction::Download(detail) => {
+                self.download_offline(source, account, detail, ctx);
+                return;
+            }
+            BrowseAction::RemoveDownload(id) => {
+                self.remove_offline(&account, &id);
+                return;
+            }
+            _ => {}
+        }
         let (detail, start) = match action {
             BrowseAction::Read(detail) => {
                 let Some(file) = detail.ebook.clone() else {
@@ -943,6 +975,7 @@ impl EchoBookUi {
             }
             BrowseAction::Listen(detail) => (detail, None),
             BrowseAction::ListenFrom(detail, secs) => (detail, Some(secs)),
+            BrowseAction::Download(_) | BrowseAction::RemoveDownload(_) => return,
         };
         // One play session at a time: end the one playing now.
         if self.remote.is_some() {
@@ -968,6 +1001,156 @@ impl EchoBookUi {
                 task,
             },
         ));
+    }
+
+    /// Which of the active account's books are downloaded, or downloading.
+    fn offline_state(&self) -> browse::Offline {
+        let mut offline = browse::Offline::default();
+        let Some(c) = &self.connected else {
+            return offline;
+        };
+        let account = &c.saved.store_key;
+        for job in self.offline_jobs.iter().filter(|j| &j.account == account) {
+            let what = job
+                .fetcher
+                .describe()
+                .unwrap_or_else(|| "Downloading…".into());
+            offline
+                .downloading
+                .insert(job.detail.summary.id.clone(), what);
+        }
+        for item in self.services.recents.list() {
+            if let Some(link) = &item.remote
+                && &link.account == account
+                && item.path.starts_with(&self.services.cache_dir)
+            {
+                offline.saved.insert(link.item_id.clone());
+            }
+        }
+        offline
+    }
+
+    /// Download every file of a book (its tracks and ebook) into the offline cache, where
+    /// Listen and Read find them too. Keeping single books offline is free.
+    fn download_offline(
+        &mut self,
+        source: Arc<dyn LibrarySource>,
+        account: String,
+        detail: Box<ItemDetail>,
+        ctx: &egui::Context,
+    ) {
+        let id = detail.summary.id.clone();
+        if self
+            .offline_jobs
+            .iter()
+            .any(|j| j.account == account && j.detail.summary.id == id)
+        {
+            return;
+        }
+        let cache = &self.services.cache_dir;
+        let mut files = Vec::new();
+        let mut paths = Vec::new();
+        for (i, t) in detail.tracks.iter().enumerate() {
+            files.push(t.clone());
+            paths.push(remote::cached(
+                cache,
+                &account,
+                &id,
+                &format!("{:03}", i + 1),
+                t,
+            ));
+        }
+        if let Some(e) = &detail.ebook {
+            files.push(e.clone());
+            paths.push(remote::cached(cache, &account, &id, &id, e));
+        }
+        if files.is_empty() {
+            return;
+        }
+        let ctx = ctx.clone();
+        let fetcher =
+            echobook_core::download::TrackFetcher::start(source, files, paths, 0, move || {
+                ctx.request_repaint()
+            });
+        self.offline_jobs.push(OfflineJob {
+            account,
+            detail,
+            fetcher,
+        });
+    }
+
+    /// Finished offline downloads become recent items, so they open without a network.
+    fn poll_offline(&mut self) {
+        let mut i = 0;
+        while i < self.offline_jobs.len() {
+            let job = &self.offline_jobs[i];
+            let n = job.fetcher.paths().len();
+            let failed = (0..n).find_map(|t| match job.fetcher.state(t) {
+                echobook_core::download::TrackState::Failed(e) => Some(e),
+                _ => None,
+            });
+            if let Some(e) = failed {
+                let job = self.offline_jobs.remove(i);
+                job.fetcher.cancel();
+                self.notice = Some(format!(
+                    "Couldn't download {}: {e}",
+                    job.detail.summary.title
+                ));
+                continue;
+            }
+            if !job.fetcher.all_done() {
+                i += 1;
+                continue;
+            }
+            let job = self.offline_jobs.remove(i);
+            let d = &job.detail;
+            let link = RemoteLink {
+                account: job.account.clone(),
+                item_id: d.summary.id.clone(),
+            };
+            let author = (!d.summary.authors.is_empty()).then(|| d.summary.authors.clone());
+            let paths = job.fetcher.paths();
+            let (tracks, ebook) = paths.split_at(d.tracks.len());
+            if let Some(first) = tracks.first() {
+                let mut item =
+                    RecentItem::new(ItemKind::Audio, first.clone(), d.summary.title.clone());
+                item.author = author.clone();
+                item.audio = tracks.to_vec();
+                item.remote = Some(link.clone());
+                let _ = self.services.recents.opened(item);
+            }
+            if let Some(path) = ebook.first()
+                && let Some(kind) = ItemKind::from_path(path)
+            {
+                let mut item = RecentItem::new(kind, path.clone(), d.summary.title.clone());
+                item.author = author;
+                item.remote = Some(link);
+                let _ = self.services.recents.opened(item);
+            }
+        }
+    }
+
+    /// Delete a book's offline copy and forget it.
+    fn remove_offline(&mut self, account: &str, item_id: &str) {
+        let items: Vec<RecentItem> = self
+            .services
+            .recents
+            .list()
+            .iter()
+            .filter(|i| {
+                i.remote
+                    .as_ref()
+                    .is_some_and(|l| l.account == account && l.item_id == item_id)
+                    && i.path.starts_with(&self.services.cache_dir)
+            })
+            .cloned()
+            .collect();
+        for item in items {
+            for f in std::iter::once(&item.path).chain(item.audio.iter()) {
+                let _ = std::fs::remove_file(f);
+            }
+            let _ = self.services.recents.remove(&item.path);
+        }
     }
 
     /// Pick up a download or play session being prepared.
@@ -1440,12 +1623,72 @@ impl EchoBookUi {
     }
 
     fn downloads(&mut self, ui: &mut Ui) {
-        empty_state(
-            ui,
-            "⬇",
-            "No downloads yet",
-            "Download a book to read or listen offline.",
-        );
+        ui.heading("Downloads");
+        for job in &self.offline_jobs {
+            card(ui, |ui| {
+                ui.label(RichText::new(&job.detail.summary.title).strong());
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        job.fetcher
+                            .describe()
+                            .unwrap_or_else(|| "Downloading…".into()),
+                    );
+                });
+            });
+        }
+        let saved: Vec<RecentItem> = self
+            .services
+            .recents
+            .list()
+            .iter()
+            .filter(|i| i.remote.is_some() && i.path.starts_with(&self.services.cache_dir))
+            .cloned()
+            .collect();
+        let mut open = None;
+        let mut remove = None;
+        for item in &saved {
+            card(ui, |ui| {
+                ui.label(RichText::new(&item.title).strong());
+                if let Some(a) = &item.author {
+                    ui.label(RichText::new(a).weak());
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let verb = if item.kind == ItemKind::Audio {
+                        "▶ Listen"
+                    } else {
+                        "📖 Read"
+                    };
+                    if filled_button(ui, verb).clicked() {
+                        let mut paths = vec![item.path.clone()];
+                        if item.kind == ItemKind::Audio && item.audio.len() > 1 {
+                            paths = item.audio.clone();
+                        }
+                        open = Some(paths);
+                    }
+                    if icon_button(ui, "🗑", &format!("Remove the download of {}", item.title))
+                        .clicked()
+                        && let Some(link) = &item.remote
+                    {
+                        remove = Some(link.clone());
+                    }
+                });
+            });
+        }
+        if let Some(link) = remove {
+            self.remove_offline(&link.account, &link.item_id);
+        }
+        if let Some(paths) = open {
+            self.open_files(paths);
+        }
+        if saved.is_empty() && self.offline_jobs.is_empty() {
+            empty_state(
+                ui,
+                "⬇",
+                "No downloads yet",
+                "Download a book from its page in the library to read or listen offline.",
+            );
+        }
         ui.add_space(8.0);
         // Supporter features are guarded in one place (echobook-core::features) and explain
         // themselves when locked.
@@ -1756,15 +1999,15 @@ mod tests {
         let c = app.connected.as_mut().unwrap();
         let view = c.open.as_mut().unwrap();
         let summary = view.items()[0].clone();
-        view.item = Some(browse::ItemView::new(&ctx, summary, c.source.clone()));
+        view.open_item(&ctx, summary);
         frames_until(&mut app, &ctx, |a| {
             let view = a.connected.as_ref().unwrap().open.as_ref().unwrap();
-            view.item.as_ref().unwrap().detail.ready().is_some()
+            view.item().unwrap().detail.ready().is_some()
         });
         frame(&mut app, &ctx, 360.0);
         let detail = {
             let view = app.connected.as_ref().unwrap().open.as_ref().unwrap();
-            view.item.as_ref().unwrap().detail.ready().unwrap().clone()
+            view.item().unwrap().detail.ready().unwrap().clone()
         };
 
         // Read: downloaded to the cache and opened at the server's chapter (spine 1).
@@ -2492,5 +2735,335 @@ mod tests {
         let v = epub_view(&app);
         let (s, e) = v.highlight.unwrap();
         assert_eq!(v.chapter().slice(s, e), "Second sentence.");
+    }
+
+    /// A mock EchoBook server with a library of `n` books (one with a very long title), a
+    /// continue shelf, covers, and one book's files.
+    fn echobook_server(n: usize) -> (mockito::ServerGuard, String) {
+        use serde_json::json;
+        let mut server = mockito::Server::new();
+        let repo = "5b0c3c38-0000-4000-8000-0000000000a1";
+        let author = "5b0c3c38-0000-4000-8000-0000000000c1";
+        let book = |i: usize| {
+            let title = if i == 0 {
+                "The Extraordinarily Long and Winding Chronicle of Supercalifragilistic_unbroken_words_in_a_title_that_never_ends".to_string()
+            } else {
+                format!("Book {i}")
+            };
+            json!({"id": format!("5b0c3c38-0000-4000-8000-{i:012}"), "repo_id": repo,
+                "title": title, "subtitle": null, "sort_title": "x",
+                "contributors": [{"id": author, "name": "Ann Leckie", "sort_name": "Leckie, Ann",
+                                  "role": "author"}],
+                "series": if i.is_multiple_of(2) { json!({"id": "5b0c3c38-0000-4000-8000-0000000000d1",
+                    "name": "Radch", "index": i}) } else { json!(null) },
+                "language": "en", "published": "2013", "formats": ["epub", "mp3"],
+                "duration_ms": 2000, "has_cover": true,
+                "created_at": "2027-01-01T00:00:00Z", "updated_at": "2027-01-01T00:00:00Z"})
+        };
+        let books: Vec<_> = (0..n).map(book).collect();
+        let json_mock = |server: &mut mockito::ServerGuard,
+                         method: &str,
+                         path: &str,
+                         body: serde_json::Value| {
+            server
+                .mock(method, path)
+                .match_query(mockito::Matcher::Any)
+                .with_header("content-type", "application/json")
+                .with_body(body.to_string())
+                .create();
+        };
+        json_mock(
+            &mut server,
+            "GET",
+            "/api/v1/meta",
+            json!({"version": "0.4.0",
+            "api": {"min": 1, "max": 1},
+            "min_client": {"web": "0.0.0", "desktop": "0.0.0", "mobile": "0.0.0"}}),
+        );
+        json_mock(
+            &mut server,
+            "GET",
+            "/api/v1/setup",
+            json!({"needs_setup": false}),
+        );
+        json_mock(
+            &mut server,
+            "POST",
+            "/api/v1/auth/refresh",
+            json!({"access_token": "a1",
+            "refresh_token": "r2", "expires_in": 900, "token_type": "bearer"}),
+        );
+        json_mock(
+            &mut server,
+            "GET",
+            "/api/v1/me",
+            json!({"id": "u", "username": "ann",
+            "email": null, "display_name": "Ann", "is_admin": false, "is_active": true,
+            "mfa_enabled": false, "created_at": "2027-01-01T00:00:00Z"}),
+        );
+        json_mock(
+            &mut server,
+            "GET",
+            "/api/v1/repos",
+            json!([{"id": repo, "name": "Books",
+            "slug": "books", "description": "", "owner_user_id": null, "owner_org_id": null,
+            "my_permission": "read", "created_at": "2027-01-01T00:00:00Z"}]),
+        );
+        json_mock(
+            &mut server,
+            "GET",
+            &format!("/api/v1/repos/{repo}/books"),
+            json!({"items": books, "total": n}),
+        );
+        json_mock(
+            &mut server,
+            "GET",
+            &format!("/api/v1/repos/{repo}/authors"),
+            json!({"items": [{"id": author, "name": "Ann Leckie", "sort_name": "Leckie, Ann",
+                              "books": n}], "total": 1}),
+        );
+        json_mock(
+            &mut server,
+            "GET",
+            &format!("/api/v1/repos/{repo}/series"),
+            json!({"items": [{"id": "5b0c3c38-0000-4000-8000-0000000000d1", "name": "Radch",
+                              "books": n / 2}], "total": 1}),
+        );
+        let progress = json!({"book_id": books[1]["id"], "file_id": null,
+            "locator": {"type": "epub", "spine": 1, "total_progression": 0.5}, "percent": 0.5,
+            "finished": false, "audio_file_id": null, "audio_seconds": null,
+            "audio_total_seconds": null, "device_name": "Phone",
+            "updated_at": "2027-01-01T10:00:00Z"});
+        json_mock(
+            &mut server,
+            "GET",
+            "/api/v1/me/continue",
+            json!([{"book": {
+            "id": books[1]["id"], "repo_id": repo, "title": "Book 1", "subtitle": null,
+            "contributors": [], "formats": ["epub"], "duration_ms": null, "has_cover": true},
+            "progress": progress}]),
+        );
+        server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(r"^/api/v1/books/[^/]+/cover$".into()),
+            )
+            .with_header("content-type", "image/png")
+            .with_body(crate::fixtures::png_1x1())
+            .create();
+        let first = books[1]["id"].as_str().unwrap().to_string();
+        let mut detail = books[1].clone();
+        let extra = json!({"status": "ready", "description": "<p>A test.</p>",
+            "publisher": "Orbit", "identifiers": {}, "subjects": [], "folder": "x",
+            "covers": [],
+            "files": [
+                {"id": "5b0c3c38-0000-4000-8000-0000000000f1", "name": "a.wav", "position": 1,
+                 "format": "wav", "media_type": "audio/wav", "size": null, "sha256": "x",
+                 "duration_ms": 2000, "page_count": null, "chapters": [], "toc": [],
+                 "media_overlays": false},
+                {"id": "5b0c3c38-0000-4000-8000-0000000000f2", "name": "b.epub", "position": 0,
+                 "format": "epub", "media_type": "application/epub+zip", "size": null,
+                 "sha256": "x", "duration_ms": null, "page_count": null, "chapters": [],
+                 "toc": [], "media_overlays": false}]});
+        for (k, v) in extra.as_object().unwrap() {
+            detail[k] = v.clone();
+        }
+        json_mock(
+            &mut server,
+            "GET",
+            &format!("/api/v1/books/{first}"),
+            detail,
+        );
+        json_mock(
+            &mut server,
+            "GET",
+            &format!("/api/v1/books/{first}/progress"),
+            progress,
+        );
+        server
+            .mock(
+                "GET",
+                format!("/api/v1/books/{first}/files/5b0c3c38-0000-4000-8000-0000000000f1")
+                    .as_str(),
+            )
+            .with_body(wav_bytes(2))
+            .create();
+        server
+            .mock(
+                "GET",
+                format!("/api/v1/books/{first}/files/5b0c3c38-0000-4000-8000-0000000000f2")
+                    .as_str(),
+            )
+            .with_body(crate::fixtures::epub3())
+            .create();
+        (server, first)
+    }
+
+    /// An app signed in to `server` as a saved EchoBook account.
+    fn echobook_app(server: &mockito::ServerGuard) -> EchoBookUi {
+        let mut app = quiet_app();
+        let base = echobook_core::api::http::normalize_server_url(&server.url()).unwrap();
+        let key = echobook_core::echobook::account_key(&base, "ann");
+        app.services
+            .store
+            .set(&key, &echobook_core::Secret::new("r1"))
+            .unwrap();
+        let i = app
+            .services
+            .accounts
+            .upsert(SavedAccount {
+                kind: echobook_core::source::SourceKind::EchoBook,
+                server: server.url(),
+                username: "ann".into(),
+                display_name: String::new(),
+                store_key: key,
+            })
+            .unwrap();
+        app.services.accounts.set_active(i).unwrap();
+        app
+    }
+
+    /// Run one frame at `size` and return every accessible widget's label and bounds.
+    fn widgets(
+        app: &mut EchoBookUi,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.show(ui));
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("accesskit");
+        tree.nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                let label = n.label().map(str::to_string).unwrap_or_default();
+                Some((
+                    label,
+                    egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    /// The EchoBook library on a phone and on a wide window: shelves and grids of same-size
+    /// cards that never reach past the right edge; then a book's page, Read, and a download
+    /// for offline that shows up in Downloads.
+    #[test]
+    fn echobook_library_fills_the_width_without_sideways_scrolling() {
+        let (server, first) = echobook_server(30);
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        ctx.enable_accesskit();
+        let mut app = echobook_app(&server);
+        let cache = tempfile::tempdir().unwrap();
+        app.services.cache_dir = cache.path().to_path_buf();
+        frames_until(&mut app, &ctx, |a| {
+            a.connected
+                .as_ref()
+                .is_some_and(|c| c.recent.ready().is_some() && c.continuing.ready().is_some())
+        });
+
+        for width in [360.0, 1280.0] {
+            let size = egui::vec2(width, 800.0);
+            // Covers arrive over a few frames.
+            for _ in 0..20 {
+                widgets(&mut app, &ctx, size);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let all = widgets(&mut app, &ctx, size);
+            for (label, rect) in &all {
+                assert!(
+                    rect.max.x <= width + 0.5,
+                    "{width}: {label:?} reaches {rect:?}"
+                );
+            }
+            let cards: Vec<_> = all
+                .iter()
+                .filter(|(l, _)| l.contains(" by Ann Leckie"))
+                .collect();
+            assert!(cards.len() >= 2, "{width}: {:?}", all);
+            // Every card the same size, the long title included.
+            let h = cards[0].1.height();
+            assert!(cards.iter().all(|(_, r)| (r.height() - h).abs() < 0.5));
+            assert!(
+                all.iter()
+                    .any(|(l, _)| l.starts_with("Book 1") && l.contains("50% done")),
+                "the continue shelf shows progress"
+            );
+        }
+
+        // The library: shelves, then every book.
+        let c = app.connected.as_mut().unwrap();
+        let lib = c.libraries.ready().unwrap()[0].clone();
+        c.open = Some(browse::LibraryView::new(lib, c.source.clone()));
+        frames_until(&mut app, &ctx, |a| {
+            a.connected
+                .as_ref()
+                .unwrap()
+                .open
+                .as_ref()
+                .unwrap()
+                .items()
+                .len()
+                == 30
+        });
+        for width in [360.0, 1280.0] {
+            let all = widgets(&mut app, &ctx, egui::vec2(width, 800.0));
+            assert!(all.iter().all(|(_, r)| r.max.x <= width + 0.5));
+            assert!(all.iter().any(|(l, _)| l == "Ann Leckie, 30 books"));
+            assert!(all.iter().any(|(l, _)| l == "See all: Recently added"));
+        }
+
+        // A book's page: read, and keep it offline.
+        let c = app.connected.as_mut().unwrap();
+        let view = c.open.as_mut().unwrap();
+        let summary = view.items().iter().find(|i| i.id == first).unwrap().clone();
+        view.open_item(&ctx, summary);
+        frames_until(&mut app, &ctx, |a| {
+            let view = a.connected.as_ref().unwrap().open.as_ref().unwrap();
+            view.item().unwrap().detail.ready().is_some()
+        });
+        let all = widgets(&mut app, &ctx, egui::vec2(360.0, 800.0));
+        assert!(all.iter().all(|(_, r)| r.max.x <= 360.5));
+        let labels: Vec<_> = all.iter().map(|(l, _)| l.as_str()).collect();
+        assert!(labels.contains(&"▶ Listen"), "{labels:?}");
+        assert!(labels.contains(&"📖 Read"));
+        assert!(labels.contains(&"⬇ Download"));
+        assert!(labels.iter().any(|l| l.starts_with("50% read")));
+
+        let detail = {
+            let view = app.connected.as_ref().unwrap().open.as_ref().unwrap();
+            view.item().unwrap().detail.ready().unwrap().clone()
+        };
+        app.browse_action(BrowseAction::Download(Box::new(detail.clone())), &ctx);
+        frames_until(&mut app, &ctx, |a| a.offline_jobs.is_empty());
+        let offline = app.offline_state();
+        assert!(offline.saved.contains(&first), "{:?}", app.notice);
+        app.section = Section::Downloads;
+        let labels: Vec<_> = widgets(&mut app, &ctx, egui::vec2(360.0, 800.0))
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.contains("Remove the download")),
+            "{labels:?}"
+        );
+
+        // Read opens the downloaded copy without fetching it again.
+        app.section = Section::Library;
+        app.browse_action(BrowseAction::Read(Box::new(detail)), &ctx);
+        frames_until(&mut app, &ctx, |a| {
+            matches!(a.viewer, Some(Viewer::Epub(_)))
+        });
+
+        app.browse_action(BrowseAction::RemoveDownload(first.clone()), &ctx);
+        assert!(!app.offline_state().saved.contains(&first));
     }
 }

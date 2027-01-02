@@ -13,8 +13,8 @@ use echobook_core::meta::{Compatibility, Platform as CorePlatform};
 use echobook_core::progress::ProgressQueue;
 use echobook_core::recents::Recents;
 use echobook_core::source::{
-    AccountInfo, Challenge, DeviceSession, Library, LibrarySource, ServerStatus, SignInStep,
-    SourceKind,
+    AccountInfo, Challenge, ContinueItem, DeviceSession, ItemSummary, Library, LibrarySource,
+    ServerStatus, SignInStep, SourceKind,
 };
 use echobook_core::store::{MemoryStore, SecretStore, open_secure_store};
 use echobook_core::task::Task;
@@ -22,6 +22,48 @@ use echobook_core::{Error, Result, Secret};
 use egui::{Button, Context, Key, Response, RichText, TextEdit, Ui};
 
 use crate::{card, filled_button, theme};
+
+/// Books on the "Continue" shelves.
+const CONTINUE_SHELF: usize = 20;
+/// Books from each library on the home's "Recently added" shelf.
+const RECENT_PER_LIBRARY: usize = 12;
+
+/// The newest books of every library, taking turns so one big library doesn't crowd out the
+/// rest. A server that can't list them gives an empty shelf.
+fn recent_in(source: &dyn LibrarySource, libraries: &[Library]) -> Result<Vec<ItemSummary>> {
+    let mut lists = Vec::new();
+    for lib in libraries {
+        match source.recent_items(&lib.id, RECENT_PER_LIBRARY) {
+            Ok(items) => lists.push(items.into_iter()),
+            Err(Error::Unsupported(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        for list in &mut lists {
+            out.extend(list.next());
+        }
+        if out.len() == before || out.len() >= RECENT_PER_LIBRARY * 2 {
+            return Ok(out);
+        }
+    }
+}
+
+/// A book on the continue shelf is being listened to when its place is in the audio.
+fn is_listening(c: &ContinueItem) -> bool {
+    c.item.kind.has_audio() && (c.progress.current_secs > 0.0 || !c.item.kind.has_ebook())
+}
+
+fn continue_fraction(c: &ContinueItem) -> f32 {
+    let p = &c.progress;
+    if is_listening(c) && p.duration_secs > 0.0 {
+        (p.current_secs / p.duration_secs) as f32
+    } else {
+        p.ebook_progress.unwrap_or(p.progress) as f32
+    }
+}
 
 /// What the screens need from the device: who we are, where sign-ins are kept, and the saved
 /// accounts.
@@ -652,6 +694,12 @@ pub(crate) struct Connected {
     pub libraries: Loadable<Vec<Library>>,
     /// The library being browsed.
     pub open: Option<crate::browse::LibraryView>,
+    /// Books part way through, for the "Continue" shelves.
+    pub continuing: Loadable<Vec<ContinueItem>>,
+    /// The newest books in every library.
+    pub recent: Loadable<Vec<ItemSummary>>,
+    /// Cover pictures, shared by every screen of this account.
+    pub covers: crate::shelf::CoverCache,
     pub sessions: Loadable<Vec<DeviceSession>>,
     revoking: Option<(String, Task<Result<()>>)>,
     revoke_error: Option<String>,
@@ -670,6 +718,9 @@ impl Connected {
             account: Loadable::Idle,
             libraries: Loadable::Idle,
             open: None,
+            continuing: Loadable::Idle,
+            recent: Loadable::Idle,
+            covers: crate::shelf::CoverCache::default(),
             sessions: Loadable::Idle,
             revoking: None,
             revoke_error: None,
@@ -701,6 +752,16 @@ impl Connected {
         ended |= self.account.poll();
         ended |= self.libraries.poll();
         ended |= self.sessions.poll();
+        ended |= self.continuing.poll();
+        ended |= self.recent.poll();
+        // The shelves need the libraries first.
+        if let (Loadable::Ready(libs), Loadable::Idle) = (&self.libraries, &self.recent) {
+            let (s, libs) = (self.source.clone(), libs.clone());
+            self.recent.start(ctx, move || recent_in(s.as_ref(), &libs));
+            let s = self.source.clone();
+            self.continuing
+                .start(ctx, move || s.continue_items(CONTINUE_SHELF));
+        }
         if let Some(view) = &mut self.open {
             ended |= std::mem::take(&mut view.ended);
         }
@@ -722,6 +783,8 @@ impl Connected {
     fn reload_libraries(&mut self, ctx: &Context) {
         let s = self.source.clone();
         self.libraries.start(ctx, move || s.libraries());
+        self.recent = Loadable::Idle;
+        self.continuing = Loadable::Idle;
     }
 
     pub fn load_sessions(&mut self, ctx: &Context) {
@@ -729,18 +792,20 @@ impl Connected {
         self.sessions.start(ctx, move || s.sessions());
     }
 
-    /// The signed-in home: the account's libraries, or one library being browsed. `status` is
-    /// a download or playback being prepared, shown on the book's page.
+    /// The signed-in home: shelves of books to continue and recently added, then the account's
+    /// libraries; or one library being browsed. `status` is a download or playback being
+    /// prepared, shown on the book's page.
     pub fn home(
         &mut self,
         ui: &mut Ui,
         status: Option<&str>,
+        offline: &crate::browse::Offline,
     ) -> Option<crate::browse::BrowseAction> {
         if let Loadable::Ready(status) = &self.status {
             update_banner(ui, &status.compatibility);
         }
         if let Some(view) = &mut self.open {
-            let (action, back) = view.show(ui, status);
+            let (action, back) = view.show(ui, &mut self.covers, status, offline);
             if back {
                 self.open = None;
             }
@@ -752,15 +817,64 @@ impl Connected {
             .ready()
             .map(|a| a.name().to_string())
             .unwrap_or_else(|| self.saved.username.clone());
-        ui.heading("Your libraries");
+        ui.heading("Home");
         crate::url_label(
             ui,
             RichText::new(format!("{name} · {}", self.saved.server)).weak(),
         );
         ui.add_space(8.0);
 
+        let source = self.source.clone();
+        let mut open_item: Option<ItemSummary> = None;
+
+        // Continue listening / reading.
+        if let Loadable::Ready(list) = &self.continuing {
+            let (listening, reading): (Vec<&ContinueItem>, Vec<&ContinueItem>) =
+                list.iter().partition(|c| is_listening(c));
+            for (title, shelf) in [
+                ("Continue listening", listening),
+                ("Continue reading", reading),
+            ] {
+                if shelf.is_empty() {
+                    continue;
+                }
+                crate::shelf::shelf_heading(ui, title, false);
+                let items: Vec<ItemSummary> = shelf.iter().map(|c| c.item.clone()).collect();
+                let done: std::collections::HashMap<&str, f32> = shelf
+                    .iter()
+                    .map(|c| (c.item.id.as_str(), continue_fraction(c)))
+                    .collect();
+                let progress = |i: &ItemSummary| done.get(i.id.as_str()).copied();
+                if let Some(item) = crate::browse::book_grid(
+                    ui,
+                    &items,
+                    &mut self.covers,
+                    &source,
+                    Some(1),
+                    &progress,
+                ) {
+                    open_item = Some(item);
+                }
+                ui.add_space(8.0);
+            }
+        }
+
+        // Recently added, across libraries.
+        if let Loadable::Ready(items) = &self.recent
+            && !items.is_empty()
+        {
+            crate::shelf::shelf_heading(ui, "Recently added", false);
+            if let Some(item) =
+                crate::browse::book_grid(ui, items, &mut self.covers, &source, Some(2), &|_| None)
+            {
+                open_item = Some(item);
+            }
+            ui.add_space(8.0);
+        }
+
         let mut open = None;
         let mut retry = false;
+        crate::shelf::shelf_heading(ui, "Libraries", false);
         match &self.libraries {
             Loadable::Idle | Loadable::Loading(_) => {
                 ui.horizontal(|ui| {
@@ -783,21 +897,12 @@ impl Connected {
                 retry = ui.button("Refresh").clicked();
             }
             Loadable::Ready(list) => {
-                for lib in list {
-                    card(ui, |ui| {
-                        let title = ui.add(
-                            Button::new(RichText::new(&lib.name).size(18.0).strong()).frame(false),
-                        );
-                        if title.clicked() {
-                            open = Some(lib.clone());
-                        }
-                        if !lib.description.is_empty() {
-                            ui.label(&lib.description);
-                        }
-                        if let Some(access) = &lib.access {
-                            ui.label(RichText::new(access).weak());
-                        }
-                    });
+                if let Some(i) = crate::shelf::grid(ui, list.len(), 180.0, None, |ui, i, w| {
+                    let lib = &list[i];
+                    let detail = lib.access.clone().unwrap_or_default();
+                    crate::shelf::name_card(ui, w, "🏛", &lib.name, &detail)
+                }) {
+                    open = Some(list[i].clone());
                 }
                 retry = ui.button("Refresh").clicked();
             }
@@ -807,6 +912,25 @@ impl Connected {
         }
         if let Some(lib) = open {
             self.open = Some(crate::browse::LibraryView::new(lib, self.source.clone()));
+        }
+        if let Some(item) = open_item {
+            let library = self
+                .libraries
+                .ready()
+                .and_then(|l| l.iter().find(|l| l.id == item.library_id).cloned())
+                .unwrap_or_else(|| Library {
+                    id: item.library_id.clone(),
+                    name: "Library".into(),
+                    description: String::new(),
+                    access: None,
+                    created: None,
+                });
+            self.open = Some(crate::browse::LibraryView::for_item(
+                ui.ctx(),
+                library,
+                self.source.clone(),
+                item,
+            ));
         }
         None
     }

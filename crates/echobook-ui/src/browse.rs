@@ -1,9 +1,12 @@
-//! Browsing one library on a server: books (paged), authors, series, collections and search,
-//! and a book's page with its cover, chapters, bookmarks and the Listen / Read buttons.
+//! Browsing one library on a server, as shelves and grids of covers: recently added, authors,
+//! series and every book; an author's books grouped by series; a series in order; search; and
+//! a book's page with its cover, details, progress, Listen / Read, download for offline,
+//! chapters and bookmarks.
 //!
-//! Works for any [`LibrarySource`]; a kind of server that can't list books yet (EchoBook, for
-//! now) says so instead of showing an empty list.
+//! Works for any [`LibrarySource`]. What a kind of server can't do ([`Error::Unsupported`]) is
+//! left out instead of showing an error.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use echobook_core::source::{
@@ -12,13 +15,18 @@ use echobook_core::source::{
 };
 use echobook_core::task::Task;
 use echobook_core::{Error, Result};
-use egui::{Button, RichText, TextEdit, TextureHandle, Ui};
+use egui::{RichText, TextEdit, Ui};
 
 use crate::account::{Loadable, error_card};
 use crate::library::clock;
+use crate::shelf::{self, CoverCache};
 use crate::{card, filled_button};
 
-const PER_PAGE: usize = 50;
+const PER_PAGE: usize = 60;
+/// Books on a library's "Recently added" shelf.
+const RECENT: usize = 24;
+/// Author and series cards are narrower than a cover needs.
+const MIN_NAME_CARD: f32 = 150.0;
 
 /// What a book's page asks the app to do.
 #[derive(Debug, Clone)]
@@ -29,27 +37,19 @@ pub(crate) enum BrowseAction {
     ListenFrom(Box<ItemDetail>, f64),
     /// Download the ebook and open it.
     Read(Box<ItemDetail>),
+    /// Keep every file of the book on this device.
+    Download(Box<ItemDetail>),
+    /// Delete the offline copy of this book (by item id).
+    RemoveDownload(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Books,
-    Authors,
-    Series,
-    Collections,
-}
-
-impl Tab {
-    const ALL: [Tab; 4] = [Tab::Books, Tab::Authors, Tab::Series, Tab::Collections];
-
-    fn label(self) -> &'static str {
-        match self {
-            Tab::Books => "Books",
-            Tab::Authors => "Authors",
-            Tab::Series => "Series",
-            Tab::Collections => "Collections",
-        }
-    }
+/// Which of this account's books are on the device, or on their way.
+#[derive(Debug, Default)]
+pub(crate) struct Offline {
+    /// Item id → what the download is doing ("Downloading 3 of 10 files").
+    pub downloading: HashMap<String, String>,
+    /// Items whose every file is downloaded.
+    pub saved: HashSet<String>,
 }
 
 fn spawn<T: Send + 'static>(ui: &Ui, job: impl FnOnce() -> T + Send + 'static) -> Task<T> {
@@ -57,77 +57,47 @@ fn spawn<T: Send + 'static>(ui: &Ui, job: impl FnOnce() -> T + Send + 'static) -
     Task::spawn(move || ctx.request_repaint(), job)
 }
 
-/// One library being browsed.
-pub(crate) struct LibraryView {
-    pub library: Library,
-    source: Arc<dyn LibrarySource>,
-    tab: Tab,
-    /// Books shown: all of them, or one author's, series' or collection's.
+/// Books loaded a page at a time.
+struct BookList {
     browse: Browse,
-    browse_title: Option<String>,
     items: Vec<ItemSummary>,
     total: usize,
     next_page: usize,
     loading: Option<Task<Result<Page<ItemSummary>>>>,
-    items_error: Option<Error>,
-    groups: Loadable<Vec<Group>>,
-    pub query: String,
-    search: Loadable<SearchResults>,
-    /// The book whose page is open.
-    pub item: Option<ItemView>,
-    /// Set when the session ended during a request.
-    pub ended: bool,
+    error: Option<Error>,
 }
 
-impl LibraryView {
-    pub fn new(library: Library, source: Arc<dyn LibrarySource>) -> Self {
+impl BookList {
+    fn new(browse: Browse) -> Self {
         Self {
-            library,
-            source,
-            tab: Tab::Books,
-            browse: Browse::All,
-            browse_title: None,
+            browse,
             items: Vec::new(),
             total: 0,
             next_page: 0,
             loading: None,
-            items_error: None,
-            groups: Loadable::Idle,
-            query: String::new(),
-            search: Loadable::Idle,
-            item: None,
-            ended: false,
+            error: None,
         }
     }
 
-    /// Books loaded so far (for tests).
-    #[cfg(test)]
-    pub fn items(&self) -> &[ItemSummary] {
-        &self.items
+    fn more(&self) -> bool {
+        self.next_page == 0 || self.items.len() < self.total
     }
 
-    fn load_more(&mut self, ui: &Ui) {
+    fn load_more(&mut self, ui: &Ui, source: &Arc<dyn LibrarySource>, library: &str) {
+        if self.loading.is_some() || self.error.is_some() || !self.more() {
+            return;
+        }
         let (s, lib, browse, page) = (
-            self.source.clone(),
-            self.library.id.clone(),
+            source.clone(),
+            library.to_string(),
             self.browse.clone(),
             self.next_page,
         );
         self.loading = Some(spawn(ui, move || s.items(&lib, &browse, page, PER_PAGE)));
     }
 
-    fn show_books(&mut self, ui: &Ui, browse: Browse, title: Option<String>) {
-        self.tab = Tab::Books;
-        self.browse = browse;
-        self.browse_title = title;
-        self.items.clear();
-        self.total = 0;
-        self.next_page = 0;
-        self.items_error = None;
-        self.load_more(ui);
-    }
-
-    fn poll(&mut self) {
+    /// Pick up a page. True if the session has ended.
+    fn poll(&mut self) -> bool {
         if let Some(task) = &mut self.loading
             && let Some(result) = task.poll()
         {
@@ -138,38 +108,398 @@ impl LibraryView {
                     self.total = page.total;
                     self.next_page += 1;
                 }
-                Err(Error::SignInRequired) => self.ended = true,
-                Err(e) => self.items_error = Some(e),
+                Err(Error::SignInRequired) => return true,
+                Err(e) => self.error = Some(e),
             }
         }
-        self.ended |= self.groups.poll();
-        self.ended |= self.search.poll();
-        if let Some(item) = &mut self.item {
-            self.ended |= item.poll();
+        false
+    }
+
+    /// The loading line, an error, or the "Load more" button under a list.
+    fn footer(&mut self, ui: &mut Ui, source: &Arc<dyn LibrarySource>, library: &str) {
+        if let Some(e) = &self.error {
+            if matches!(e, Error::Unsupported(_)) {
+                ui.label(RichText::new(e.to_string()).weak());
+                return;
+            }
+            error_card(ui, &e.to_string());
+            if ui.button("Try again").clicked() {
+                self.error = None;
+                self.load_more(ui, source, library);
+            }
+        } else if self.loading.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading books…");
+            });
+        } else if self.items.is_empty() {
+            crate::empty_state(ui, "📚", "No books here", "There are no books here yet.");
+        } else if self.items.len() < self.total {
+            ui.label(RichText::new(format!("{} of {} books", self.items.len(), self.total)).weak());
+            let more = ui.button("Load more");
+            // Load the next page on its own once the button scrolls into view.
+            if more.clicked() || ui.is_rect_visible(more.rect) {
+                self.load_more(ui, source, library);
+            }
+        }
+    }
+}
+
+/// A grid of book cards; returns the book that was clicked.
+pub(crate) fn book_grid(
+    ui: &mut Ui,
+    items: &[ItemSummary],
+    covers: &mut CoverCache,
+    source: &Arc<dyn LibrarySource>,
+    rows: Option<usize>,
+    progress: &dyn Fn(&ItemSummary) -> Option<f32>,
+) -> Option<ItemSummary> {
+    let ctx = ui.ctx().clone();
+    shelf::grid(ui, items.len(), shelf::MIN_CARD, rows, |ui, i, w| {
+        let item = &items[i];
+        let tex = covers.get(&ctx, source, item);
+        shelf::book_card(ui, w, item, tex.as_ref(), progress(item))
+    })
+    .map(|i| items[i].clone())
+}
+
+/// A grid of author, series or collection cards; returns the one that was clicked.
+fn group_grid(ui: &mut Ui, icon: &str, groups: &[Group], rows: Option<usize>) -> Option<Group> {
+    shelf::grid(ui, groups.len(), MIN_NAME_CARD, rows, |ui, i, w| {
+        let g = &groups[i];
+        shelf::name_card(ui, w, icon, &g.name, &book_count(g.book_count))
+    })
+    .map(|i| groups[i].clone())
+}
+
+fn book_count(n: Option<usize>) -> String {
+    match n {
+        Some(1) => "1 book".into(),
+        Some(n) => format!("{n} books"),
+        None => String::new(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    Authors,
+    Series,
+    Collections,
+}
+
+impl GroupKind {
+    fn title(self) -> &'static str {
+        match self {
+            GroupKind::Authors => "Authors",
+            GroupKind::Series => "Series",
+            GroupKind::Collections => "Collections",
         }
     }
 
-    /// Draw the library, or the open book. Returns what to do, and whether to go back to the
-    /// list of libraries.
-    pub fn show(&mut self, ui: &mut Ui, status: Option<&str>) -> (Option<BrowseAction>, bool) {
+    fn icon(self) -> &'static str {
+        match self {
+            GroupKind::Authors => "👤",
+            GroupKind::Series => "📚",
+            GroupKind::Collections => "🗂",
+        }
+    }
+
+    fn browse(self, g: &Group) -> (Browse, String) {
+        match self {
+            GroupKind::Authors => (Browse::Author(g.id.clone()), g.name.clone()),
+            GroupKind::Series => (Browse::Series(g.id.clone()), g.name.clone()),
+            GroupKind::Collections => (Browse::Collection(g.id.clone()), g.name.clone()),
+        }
+    }
+}
+
+/// One screen inside a library; the library keeps a stack of them for Back.
+enum Screen {
+    /// Every author, series or collection.
+    Groups(GroupKind),
+    /// An author's books, grouped by series, or a series in order.
+    Books {
+        list: BookList,
+        title: String,
+    },
+    /// A list already loaded (the whole "Recently added" shelf).
+    Items {
+        title: String,
+        items: Vec<ItemSummary>,
+    },
+    Search(Loadable<SearchResults>),
+    Book(Box<ItemView>),
+}
+
+/// One library being browsed.
+pub(crate) struct LibraryView {
+    pub library: Library,
+    source: Arc<dyn LibrarySource>,
+    stack: Vec<Screen>,
+    /// Opened from the account's home to show one book: Back from it leaves the library.
+    book_only: bool,
+    all: BookList,
+    recent: Loadable<Vec<ItemSummary>>,
+    authors: Loadable<Vec<Group>>,
+    series: Loadable<Vec<Group>>,
+    collections: Loadable<Vec<Group>>,
+    pub query: String,
+    /// Set when the session ended during a request.
+    pub ended: bool,
+}
+
+impl LibraryView {
+    pub fn new(library: Library, source: Arc<dyn LibrarySource>) -> Self {
+        Self {
+            library,
+            source,
+            stack: Vec::new(),
+            book_only: false,
+            all: BookList::new(Browse::All),
+            recent: Loadable::Idle,
+            authors: Loadable::Idle,
+            series: Loadable::Idle,
+            collections: Loadable::Idle,
+            query: String::new(),
+            ended: false,
+        }
+    }
+
+    /// Open straight onto one book's page (from a shelf on the account's home).
+    pub fn for_item(
+        ctx: &egui::Context,
+        library: Library,
+        source: Arc<dyn LibrarySource>,
+        item: ItemSummary,
+    ) -> Self {
+        let mut view = Self::new(library, source.clone());
+        view.book_only = true;
+        view.stack
+            .push(Screen::Book(Box::new(ItemView::new(ctx, item, source))));
+        view
+    }
+
+    /// Books loaded so far (for tests).
+    #[cfg(test)]
+    pub fn items(&self) -> &[ItemSummary] {
+        &self.all.items
+    }
+
+    /// The book whose page is open, if one is.
+    pub fn item_mut(&mut self) -> Option<&mut ItemView> {
+        match self.stack.last_mut() {
+            Some(Screen::Book(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The book whose page is open, if one is.
+    #[cfg(test)]
+    pub fn item(&self) -> Option<&ItemView> {
+        match self.stack.last() {
+            Some(Screen::Book(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Open a book's page.
+    pub fn open_item(&mut self, ctx: &egui::Context, item: ItemSummary) {
+        self.stack.push(Screen::Book(Box::new(ItemView::new(
+            ctx,
+            item,
+            self.source.clone(),
+        ))));
+    }
+
+    /// Go back one screen. False when there is nothing to go back to inside the library.
+    pub fn back(&mut self) -> bool {
+        if self.stack.pop().is_some() {
+            !(self.book_only && self.stack.is_empty())
+        } else {
+            false
+        }
+    }
+
+    fn start_home(&mut self, ui: &Ui) {
+        let ctx = ui.ctx().clone();
+        if matches!(self.recent, Loadable::Idle) {
+            let (s, lib) = (self.source.clone(), self.library.id.clone());
+            self.recent
+                .start(&ctx, move || s.recent_items(&lib, RECENT));
+        }
+        if matches!(self.authors, Loadable::Idle) {
+            let (s, lib) = (self.source.clone(), self.library.id.clone());
+            self.authors.start(&ctx, move || s.authors(&lib));
+        }
+        if matches!(self.series, Loadable::Idle) {
+            let (s, lib) = (self.source.clone(), self.library.id.clone());
+            self.series.start(&ctx, move || s.series(&lib));
+        }
+        if matches!(self.collections, Loadable::Idle) {
+            let (s, lib) = (self.source.clone(), self.library.id.clone());
+            self.collections.start(&ctx, move || s.collections(&lib));
+        }
+        self.all.load_more(ui, &self.source, &self.library.id);
+    }
+
+    fn poll(&mut self) {
+        self.ended |= self.all.poll();
+        self.ended |= self.recent.poll();
+        self.ended |= self.authors.poll();
+        self.ended |= self.series.poll();
+        self.ended |= self.collections.poll();
+        for screen in &mut self.stack {
+            self.ended |= match screen {
+                Screen::Books { list, .. } => list.poll(),
+                Screen::Search(s) => s.poll(),
+                Screen::Book(v) => v.poll(),
+                _ => false,
+            };
+        }
+    }
+
+    fn open_book(&mut self, ui: &Ui, item: ItemSummary) {
+        self.open_item(ui.ctx(), item);
+    }
+
+    /// Draw the library, or the screen open in it. Returns what to do, and whether to go back
+    /// to the account's home.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        covers: &mut CoverCache,
+        status: Option<&str>,
+        offline: &Offline,
+    ) -> (Option<BrowseAction>, bool) {
         self.poll();
-        if self.next_page == 0 && self.loading.is_none() && self.items_error.is_none() {
-            self.load_more(ui);
+        let back_label = if self.stack.is_empty() || (self.book_only && self.stack.len() == 1) {
+            "⬅ Home"
+        } else {
+            "⬅ Back"
+        };
+        if ui.button(back_label).on_hover_text("Go back").clicked() {
+            return (None, !self.back());
         }
-        if let Some(item) = &mut self.item {
-            let back = ui.button("⬅ Back").on_hover_text("Back to the library");
-            if back.clicked() {
-                self.item = None;
-                return (None, false);
+        let source = self.source.clone();
+        let lib = self.library.id.clone();
+        let mut open: Option<ItemSummary> = None;
+        let mut push: Option<Screen> = None;
+        let mut action = None;
+        match self.stack.last_mut() {
+            None => {
+                self.start_home(ui);
+                return (self.home(ui, covers), false);
             }
-            return (item.show(ui, &self.source, status), false);
+            Some(Screen::Book(view)) => {
+                action = view.show(ui, &source, covers, status, offline);
+            }
+            Some(Screen::Groups(kind)) => {
+                let kind = *kind;
+                ui.heading(kind.title());
+                let list = match kind {
+                    GroupKind::Authors => &self.authors,
+                    GroupKind::Series => &self.series,
+                    GroupKind::Collections => &self.collections,
+                };
+                match list {
+                    Loadable::Idle | Loadable::Loading(_) => {
+                        ui.spinner();
+                    }
+                    Loadable::Failed(e) => error_card(ui, &e.to_string()),
+                    Loadable::Ready(groups) if groups.is_empty() => {
+                        ui.label(format!("No {} yet.", kind.title().to_lowercase()));
+                    }
+                    Loadable::Ready(groups) => {
+                        if let Some(g) = group_grid(ui, kind.icon(), groups, None) {
+                            let (browse, title) = kind.browse(&g);
+                            push = Some(Screen::Books {
+                                list: BookList::new(browse),
+                                title,
+                            });
+                        }
+                    }
+                }
+            }
+            Some(Screen::Books { list, title }) => {
+                ui.heading(title.as_str());
+                // An author or series has few enough books to load them all.
+                list.load_more(ui, &source, &lib);
+                if matches!(list.browse, Browse::Author(_)) {
+                    for (series, books) in by_series(&list.items) {
+                        let heading = series.unwrap_or_else(|| "Other books".into());
+                        ui.label(RichText::new(heading).size(18.0).strong());
+                        if let Some(item) = book_grid(ui, &books, covers, &source, None, &|_| None)
+                        {
+                            open = Some(item);
+                        }
+                    }
+                } else if let Some(item) =
+                    book_grid(ui, &list.items, covers, &source, None, &|_| None)
+                {
+                    open = Some(item);
+                }
+                list.footer(ui, &source, &lib);
+            }
+            Some(Screen::Items { title, items }) => {
+                ui.heading(title.as_str());
+                if let Some(item) = book_grid(ui, items, covers, &source, None, &|_| None) {
+                    open = Some(item);
+                }
+            }
+            Some(Screen::Search(results)) => {
+                ui.heading(format!("Search: {}", self.query.trim()));
+                match results {
+                    Loadable::Idle | Loadable::Loading(_) => {
+                        ui.spinner();
+                    }
+                    Loadable::Failed(e) => error_card(ui, &e.to_string()),
+                    Loadable::Ready(found) => {
+                        if found.items.is_empty()
+                            && found.authors.is_empty()
+                            && found.series.is_empty()
+                        {
+                            ui.label("Nothing found.");
+                        }
+                        for (kind, groups) in [
+                            (GroupKind::Authors, &found.authors),
+                            (GroupKind::Series, &found.series),
+                        ] {
+                            if groups.is_empty() {
+                                continue;
+                            }
+                            ui.label(RichText::new(kind.title()).size(18.0).strong());
+                            if let Some(g) = group_grid(ui, kind.icon(), groups, None) {
+                                let (browse, title) = kind.browse(&g);
+                                push = Some(Screen::Books {
+                                    list: BookList::new(browse),
+                                    title,
+                                });
+                            }
+                        }
+                        if !found.items.is_empty() {
+                            ui.label(RichText::new("Books").size(18.0).strong());
+                            if let Some(item) =
+                                book_grid(ui, &found.items, covers, &source, None, &|_| None)
+                            {
+                                open = Some(item);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let back = ui
-            .button("⬅ Libraries")
-            .on_hover_text("Back to your libraries");
-        if back.clicked() {
-            return (None, true);
+        if let Some(screen) = push {
+            self.stack.push(screen);
         }
+        if let Some(item) = open {
+            self.open_book(ui, item);
+        }
+        (action, false)
+    }
+
+    /// The library's shelves.
+    fn home(&mut self, ui: &mut Ui, covers: &mut CoverCache) -> Option<BrowseAction> {
+        let source = self.source.clone();
         ui.heading(&self.library.name);
         if !self.library.description.is_empty() {
             ui.label(&self.library.description);
@@ -177,171 +507,141 @@ impl LibraryView {
         if let Some(access) = &self.library.access {
             ui.label(RichText::new(access).weak());
         }
-        if let Some(Error::Unsupported(_)) = &self.items_error {
+        if let Some(Error::Unsupported(what)) = &self.all.error {
             card(ui, |ui| {
-                ui.label(
-                    RichText::new("Browsing the books in this library arrives in the next update.")
-                        .weak(),
-                );
+                ui.label(RichText::new(format!("This server doesn't support {what}.")).weak());
             });
-            return (None, false);
+            return None;
         }
 
         // Search.
         let mut run_search = false;
         ui.horizontal(|ui| {
             let label = ui.label("Search");
+            let width = (ui.available_width() - 100.0).clamp(80.0, 360.0);
             let field = ui
                 .add(
                     TextEdit::singleline(&mut self.query)
                         .hint_text("Title, author or series")
-                        .desired_width(240.0),
+                        .desired_width(width),
                 )
                 .labelled_by(label.id);
             run_search = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Search").clicked() {
+            if crate::icon_button(ui, "🔍", "Search").clicked() {
                 run_search = true;
             }
-            if !matches!(self.search, Loadable::Idle) && ui.button("Clear").clicked() {
-                self.search = Loadable::Idle;
-                self.query.clear();
-            }
         });
+        let mut push = None;
         if run_search && !self.query.trim().is_empty() {
-            let (s, lib, q) = (
-                self.source.clone(),
-                self.library.id.clone(),
-                self.query.clone(),
-            );
-            self.search.start(ui.ctx(), move || s.search(&lib, &q));
+            let (s, lib, q) = (source.clone(), self.library.id.clone(), self.query.clone());
+            let mut results = Loadable::Idle;
+            results.start(ui.ctx(), move || s.search(&lib, &q));
+            push = Some(Screen::Search(results));
         }
-        let mut open: Option<ItemSummary> = None;
-        let mut pick: Option<(Browse, String)> = None;
-        match &self.search {
-            Loadable::Idle => {}
-            Loadable::Loading(_) => {
-                ui.spinner();
-            }
-            Loadable::Failed(e) => error_card(ui, &e.to_string()),
-            Loadable::Ready(found) => {
-                ui.label(RichText::new("Search results").strong());
-                if found.items.is_empty() && found.authors.is_empty() && found.series.is_empty() {
-                    ui.label("Nothing found.");
-                }
-                for a in &found.authors {
-                    if group_row(ui, "Author", a) {
-                        pick = Some((Browse::Author(a.id.clone()), format!("By {}", a.name)));
-                    }
-                }
-                for s in &found.series {
-                    if group_row(ui, "Series", s) {
-                        pick = Some((Browse::Series(s.id.clone()), s.name.clone()));
-                    }
-                }
-                for item in &found.items {
-                    if item_row(ui, item) {
-                        open = Some(item.clone());
-                    }
-                }
-                ui.separator();
-            }
-        }
+        let mut open = None;
 
-        // Tabs.
-        let mut tab = self.tab;
-        ui.horizontal_wrapped(|ui| {
-            for t in Tab::ALL {
-                ui.selectable_value(&mut tab, t, t.label());
-            }
-        });
-        if tab != self.tab {
-            self.tab = tab;
-            let (s, lib) = (self.source.clone(), self.library.id.clone());
-            match tab {
-                Tab::Books => self.show_books(ui, Browse::All, None),
-                Tab::Authors => self.groups.start(ui.ctx(), move || s.authors(&lib)),
-                Tab::Series => self.groups.start(ui.ctx(), move || s.series(&lib)),
-                Tab::Collections => self.groups.start(ui.ctx(), move || s.collections(&lib)),
-            }
-        }
-
-        if self.tab == Tab::Books {
-            if let Some(title) = &self.browse_title {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(18.0).strong());
-                    if ui.button("All books").clicked() {
-                        pick = Some((Browse::All, String::new()));
-                    }
+        // Recently added.
+        if let Loadable::Ready(items) = &self.recent
+            && !items.is_empty()
+        {
+            ui.add_space(8.0);
+            let more = items.len() > shelf::per_row(ui, shelf::MIN_CARD);
+            if shelf::shelf_heading(ui, "Recently added", more) {
+                push = Some(Screen::Items {
+                    title: "Recently added".into(),
+                    items: items.clone(),
                 });
             }
-            for item in &self.items {
-                if item_row(ui, item) {
-                    open = Some(item.clone());
-                }
-            }
-            if let Some(e) = &self.items_error {
-                error_card(ui, &e.to_string());
-                if ui.button("Try again").clicked() {
-                    self.items_error = None;
-                    self.load_more(ui);
-                }
-            } else if self.loading.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading books…");
-                });
-            } else if self.items.is_empty() {
-                crate::empty_state(ui, "📚", "No books here", "This library has no books yet.");
-            } else if self.items.len() < self.total {
-                ui.label(
-                    RichText::new(format!("{} of {} books", self.items.len(), self.total)).weak(),
-                );
-                if ui.button("Load more").clicked() {
-                    self.load_more(ui);
-                }
-            }
-        } else {
-            let kind = match self.tab {
-                Tab::Authors => "Author",
-                Tab::Series => "Series",
-                _ => "Collection",
+            open = open.or(book_grid(ui, items, covers, &source, Some(1), &|_| None));
+        }
+
+        // Authors, series and collections, a row of each.
+        for kind in [
+            GroupKind::Authors,
+            GroupKind::Series,
+            GroupKind::Collections,
+        ] {
+            let list = match kind {
+                GroupKind::Authors => &self.authors,
+                GroupKind::Series => &self.series,
+                GroupKind::Collections => &self.collections,
             };
-            match &self.groups {
-                Loadable::Idle | Loadable::Loading(_) => {
-                    ui.spinner();
-                }
-                Loadable::Failed(e) => error_card(ui, &e.to_string()),
-                Loadable::Ready(list) if list.is_empty() => {
-                    ui.label(format!("No {} yet.", self.tab.label().to_lowercase()));
-                }
-                Loadable::Ready(list) => {
-                    for g in list {
-                        if group_row(ui, kind, g) {
-                            let browse = match self.tab {
-                                Tab::Authors => Browse::Author(g.id.clone()),
-                                Tab::Series => Browse::Series(g.id.clone()),
-                                _ => Browse::Collection(g.id.clone()),
-                            };
-                            let title = match self.tab {
-                                Tab::Authors => format!("By {}", g.name),
-                                _ => g.name.clone(),
-                            };
-                            pick = Some((browse, title));
-                        }
-                    }
-                }
+            let Loadable::Ready(groups) = list else {
+                continue;
+            };
+            if groups.is_empty() {
+                continue;
+            }
+            ui.add_space(8.0);
+            let more = groups.len() > shelf::per_row(ui, MIN_NAME_CARD);
+            if shelf::shelf_heading(ui, kind.title(), more) {
+                push = Some(Screen::Groups(kind));
+            }
+            if let Some(g) = group_grid(ui, kind.icon(), groups, Some(1)) {
+                let (browse, title) = kind.browse(&g);
+                push = Some(Screen::Books {
+                    list: BookList::new(browse),
+                    title,
+                });
             }
         }
 
-        if let Some((browse, title)) = pick {
-            let title = (browse != Browse::All).then_some(title);
-            self.show_books(ui, browse, title);
+        // Every book.
+        ui.add_space(8.0);
+        let title = if self.all.total > 0 {
+            format!("All books ({})", self.all.total)
+        } else {
+            "All books".into()
+        };
+        shelf::shelf_heading(ui, &title, false);
+        open = open.or(book_grid(
+            ui,
+            &self.all.items,
+            covers,
+            &source,
+            None,
+            &|_| None,
+        ));
+        let lib = self.library.id.clone();
+        self.all.footer(ui, &source, &lib);
+
+        if let Some(screen) = push {
+            self.stack.push(screen);
         }
-        if let Some(summary) = open {
-            self.item = Some(ItemView::new(ui.ctx(), summary, self.source.clone()));
+        if let Some(item) = open {
+            self.open_book(ui, item);
         }
-        (None, false)
+        None
     }
+}
+
+/// "Imperial Radch #2" → "Imperial Radch".
+fn series_name(line: &str) -> String {
+    match line.rfind(" #") {
+        Some(i)
+            if line[i + 2..]
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.') =>
+        {
+            line[..i].to_string()
+        }
+        _ => line.to_string(),
+    }
+}
+
+/// An author's books grouped by series, series in the order the books came, books without a
+/// series last.
+fn by_series(items: &[ItemSummary]) -> Vec<(Option<String>, Vec<ItemSummary>)> {
+    let mut groups: Vec<(Option<String>, Vec<ItemSummary>)> = Vec::new();
+    for item in items {
+        let key = item.series.as_deref().map(series_name);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, list)) => list.push(item.clone()),
+            None => groups.push((key, vec![item.clone()])),
+        }
+    }
+    groups.sort_by_key(|(k, _)| k.is_none());
+    groups
 }
 
 fn kind_badge(kind: ItemKind) -> &'static str {
@@ -352,65 +652,11 @@ fn kind_badge(kind: ItemKind) -> &'static str {
     }
 }
 
-/// A book in a list; true when it was clicked.
-fn item_row(ui: &mut Ui, item: &ItemSummary) -> bool {
-    let mut clicked = false;
-    card(ui, |ui| {
-        let title =
-            ui.add(Button::new(RichText::new(&item.title).size(17.0).strong()).frame(false));
-        let label = format!("Open {}", item.title);
-        title.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        clicked = title.clicked();
-        let mut line = Vec::new();
-        if !item.authors.is_empty() {
-            line.push(item.authors.clone());
-        }
-        if let Some(s) = &item.series {
-            line.push(s.clone());
-        }
-        if !line.is_empty() {
-            ui.label(line.join(" · "));
-        }
-        let mut meta = vec![kind_badge(item.kind).to_string()];
-        if let Some(d) = item.duration_secs.filter(|d| *d > 0.0) {
-            meta.push(clock((d * 1000.0) as u64));
-        }
-        if let Some(f) = &item.ebook_format {
-            meta.push(f.to_uppercase());
-        }
-        ui.label(RichText::new(meta.join(" · ")).weak());
-    });
-    clicked
-}
-
-/// An author, series or collection in a list; true when it was clicked.
-fn group_row(ui: &mut Ui, kind: &str, g: &Group) -> bool {
-    let mut clicked = false;
-    card(ui, |ui| {
-        let b = ui.add(Button::new(RichText::new(&g.name).strong()).frame(false));
-        let label = format!("{kind}: {}", g.name);
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        clicked = b.clicked();
-        let mut meta = vec![kind.to_string()];
-        if let Some(n) = g.book_count {
-            meta.push(if n == 1 {
-                "1 book".into()
-            } else {
-                format!("{n} books")
-            });
-        }
-        ui.label(RichText::new(meta.join(" · ")).weak());
-    });
-    clicked
-}
-
 /// A book's page.
 pub(crate) struct ItemView {
     pub summary: ItemSummary,
     pub detail: Loadable<ItemDetail>,
     bookmarks: Loadable<Vec<Bookmark>>,
-    cover: Option<Task<Result<Vec<u8>>>>,
-    cover_texture: Option<TextureHandle>,
     removing: Option<Task<Result<()>>>,
     bookmark_error: Option<String>,
 }
@@ -422,20 +668,13 @@ impl ItemView {
         detail.start(ctx, move || s.item(&id));
         let mut bookmarks = Loadable::Idle;
         if summary.kind.has_audio() {
-            let (s, id) = (source.clone(), summary.id.clone());
+            let (s, id) = (source, summary.id.clone());
             bookmarks.start(ctx, move || s.bookmarks(&id));
         }
-        let cover = summary.has_cover.then(|| {
-            let (s, id) = (source, summary.id.clone());
-            let ctx = ctx.clone();
-            Task::spawn(move || ctx.request_repaint(), move || s.cover(&id))
-        });
         Self {
             summary,
             detail,
             bookmarks,
-            cover,
-            cover_texture: None,
             removing: None,
             bookmark_error: None,
         }
@@ -463,147 +702,118 @@ impl ItemView {
         self.bookmarks.start(ctx, move || s.bookmarks(&id));
     }
 
+    fn header(&self, ui: &mut Ui) {
+        let s = &self.summary;
+        ui.label(RichText::new(&s.title).size(26.0).strong());
+        if let Some(sub) = &s.subtitle {
+            ui.label(RichText::new(sub).size(18.0));
+        }
+        if !s.authors.is_empty() {
+            ui.label(format!("by {}", s.authors));
+        }
+        if !s.narrators.is_empty() {
+            ui.label(RichText::new(format!("Narrated by {}", s.narrators)).weak());
+        }
+        if let Some(series) = &s.series {
+            ui.label(RichText::new(series).weak());
+        }
+        let mut meta = vec![kind_badge(s.kind).to_string()];
+        if let Some(d) = s.duration_secs.filter(|d| *d > 0.0) {
+            meta.push(clock((d * 1000.0) as u64));
+        }
+        ui.label(RichText::new(meta.join(" · ")).weak());
+    }
+
     fn show(
         &mut self,
         ui: &mut Ui,
         source: &Arc<dyn LibrarySource>,
+        covers: &mut CoverCache,
         status: Option<&str>,
+        offline: &Offline,
     ) -> Option<BrowseAction> {
-        if let Some(task) = &mut self.cover
-            && let Some(result) = task.poll()
-        {
-            self.cover = None;
-            if let Ok(pic) = result
-                .map_err(|e| e.to_string())
-                .and_then(|b| echobook_reader::picture::decode(&b).map_err(|e| e.to_string()))
-            {
-                self.cover_texture = Some(ui.ctx().load_texture(
-                    format!("cover-{}", self.summary.id),
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [pic.width as usize, pic.height as usize],
-                        &pic.rgba,
-                    ),
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-        }
         let mut action = None;
-        let s = &self.summary;
-        ui.horizontal_top(|ui| {
-            if let Some(tex) = &self.cover_texture {
-                let size = tex.resolution_vec2();
-                let scale = (160.0 / size.x.max(1.0)).min(220.0 / size.y.max(1.0));
-                ui.add(
-                    egui::Image::new(tex)
-                        .fit_to_exact_size(size * scale)
-                        .alt_text(format!("Cover of {}", s.title)),
-                );
+        let tex = covers.get(ui.ctx(), source, &self.summary);
+        let wide = ui.available_width() >= 560.0;
+        let cover_w: f32 = if wide { 200.0 } else { 150.0 };
+        let draw_cover = |ui: &mut Ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(cover_w, cover_w * 1.5), egui::Sense::hover());
+            match &tex {
+                Some(t) => {
+                    let size = t.resolution_vec2();
+                    let scale =
+                        (rect.width() / size.x.max(1.0)).min(rect.height() / size.y.max(1.0));
+                    egui::Image::new(t)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .alt_text(format!("Cover of {}", self.summary.title))
+                        .paint_at(
+                            ui,
+                            egui::Rect::from_center_size(rect.center(), size * scale),
+                        );
+                }
+                None => {
+                    let s = crate::theme::scheme(ui.visuals().dark_mode);
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(12),
+                        s.secondary_container,
+                    );
+                }
             }
-            ui.vertical(|ui| {
-                ui.heading(&s.title);
-                if let Some(sub) = &s.subtitle {
-                    ui.label(sub);
-                }
-                if !s.authors.is_empty() {
-                    ui.label(format!("by {}", s.authors));
-                }
-                if !s.narrators.is_empty() {
-                    ui.label(RichText::new(format!("Narrated by {}", s.narrators)).weak());
-                }
-                if let Some(series) = &s.series {
-                    ui.label(RichText::new(series).weak());
-                }
-                ui.label(RichText::new(kind_badge(s.kind)).weak());
-            });
-        });
-
-        match &self.detail {
-            Loadable::Idle | Loadable::Loading(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading the book…");
+        };
+        if wide {
+            ui.horizontal_top(|ui| {
+                draw_cover(ui);
+                ui.vertical(|ui| {
+                    self.header(ui);
+                    action = self.actions(ui, status, offline);
                 });
+            });
+        } else {
+            ui.vertical_centered(draw_cover);
+            self.header(ui);
+            action = self.actions(ui, status, offline);
+        }
+
+        if let Loadable::Ready(d) = &self.detail {
+            if let Some(desc) = &d.description {
+                ui.add_space(8.0);
+                ui.label(strip_tags(desc));
             }
-            Loadable::Failed(e) => error_card(ui, &e.to_string()),
-            Loadable::Ready(d) => {
-                card(ui, |ui| {
-                    if let Some(p) = &d.progress {
-                        let pct = if p.finished {
-                            "Finished".to_string()
-                        } else if d.summary.kind.has_audio() && p.duration_secs > 0.0 {
-                            format!(
-                                "{}% listened · {}",
-                                (p.progress * 100.0).round(),
-                                clock((p.current_secs * 1000.0) as u64)
-                            )
-                        } else {
-                            format!(
-                                "{}% read",
-                                (p.ebook_progress.unwrap_or(p.progress) * 100.0).round()
-                            )
-                        };
-                        ui.label(pct);
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        let busy = status.is_some();
-                        if !d.tracks.is_empty()
-                            && ui
-                                .add_enabled_ui(!busy, |ui| filled_button(ui, "▶ Listen"))
-                                .inner
-                                .clicked()
-                        {
-                            action = Some(BrowseAction::Listen(Box::new(d.clone())));
-                        }
-                        if d.ebook.is_some()
-                            && ui
-                                .add_enabled_ui(!busy, |ui| filled_button(ui, "📖 Read"))
-                                .inner
-                                .clicked()
-                        {
-                            action = Some(BrowseAction::Read(Box::new(d.clone())));
-                        }
-                    });
-                    if let Some(status) = status {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(status);
+            let mut facts = Vec::new();
+            if let Some(p) = &d.publisher {
+                facts.push(p.clone());
+            }
+            if let Some(p) = &d.published {
+                facts.push(p.clone());
+            }
+            if !facts.is_empty() {
+                ui.label(RichText::new(facts.join(" · ")).weak());
+            }
+            let formats = formats_line(d);
+            if !formats.is_empty() {
+                ui.label(RichText::new(formats).weak());
+            }
+            if !d.chapters.is_empty() {
+                ui.collapsing(format!("Chapters ({})", d.chapters.len()), |ui| {
+                    for c in &d.chapters {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(clock((c.start_secs * 1000.0) as u64))
+                                    .monospace()
+                                    .weak(),
+                            );
+                            ui.label(&c.title);
                         });
                     }
-                    if d.tracks.is_empty() && d.ebook.is_none() {
-                        ui.label("This book has no files EchoBook can open.");
-                    }
                 });
-                if let Some(desc) = &d.description {
-                    ui.label(strip_tags(desc));
-                }
-                let mut facts = Vec::new();
-                if let Some(p) = &d.publisher {
-                    facts.push(p.clone());
-                }
-                if let Some(p) = &d.published {
-                    facts.push(p.clone());
-                }
-                if !facts.is_empty() {
-                    ui.label(RichText::new(facts.join(" · ")).weak());
-                }
-                if !d.chapters.is_empty() {
-                    ui.collapsing(format!("Chapters ({})", d.chapters.len()), |ui| {
-                        for c in &d.chapters {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(clock((c.start_secs * 1000.0) as u64))
-                                        .monospace()
-                                        .weak(),
-                                );
-                                ui.label(&c.title);
-                            });
-                        }
-                    });
-                }
             }
         }
 
-        if self.summary.kind.has_audio() {
+        let bookmarks_supported =
+            !matches!(self.bookmarks, Loadable::Failed(Error::Unsupported(_)));
+        if self.summary.kind.has_audio() && bookmarks_supported {
             let detail = self.detail.ready().cloned();
             let mut remove = None;
             ui.collapsing("Bookmarks", |ui| match &self.bookmarks {
@@ -652,6 +862,121 @@ impl ItemView {
         }
         action
     }
+
+    /// Progress, and the Listen / Read / Download buttons.
+    fn actions(
+        &self,
+        ui: &mut Ui,
+        status: Option<&str>,
+        offline: &Offline,
+    ) -> Option<BrowseAction> {
+        let mut action = None;
+        ui.add_space(8.0);
+        match &self.detail {
+            Loadable::Idle | Loadable::Loading(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading the book…");
+                });
+            }
+            Loadable::Failed(e) => error_card(ui, &e.to_string()),
+            Loadable::Ready(d) => {
+                if let Some((fraction, text)) = progress_text(d) {
+                    ui.label(&text);
+                    shelf::progress_bar(ui, fraction, &text);
+                }
+                let busy = status.is_some();
+                ui.horizontal_wrapped(|ui| {
+                    if !d.tracks.is_empty()
+                        && ui
+                            .add_enabled_ui(!busy, |ui| filled_button(ui, "▶ Listen"))
+                            .inner
+                            .clicked()
+                    {
+                        action = Some(BrowseAction::Listen(Box::new(d.clone())));
+                    }
+                    if d.ebook.is_some()
+                        && ui
+                            .add_enabled_ui(!busy, |ui| filled_button(ui, "📖 Read"))
+                            .inner
+                            .clicked()
+                    {
+                        action = Some(BrowseAction::Read(Box::new(d.clone())));
+                    }
+                    let id = &d.summary.id;
+                    let has_files = !d.tracks.is_empty() || d.ebook.is_some();
+                    if let Some(what) = offline.downloading.get(id) {
+                        ui.spinner();
+                        ui.label(what);
+                    } else if offline.saved.contains(id) {
+                        ui.label("✔ Downloaded");
+                        if crate::icon_button(ui, "🗑", "Remove the download").clicked() {
+                            action = Some(BrowseAction::RemoveDownload(id.clone()));
+                        }
+                    } else if has_files && ui.button("⬇ Download").clicked() {
+                        action = Some(BrowseAction::Download(Box::new(d.clone())));
+                    }
+                });
+                if let Some(status) = status {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(status);
+                    });
+                }
+                if d.tracks.is_empty() && d.ebook.is_none() {
+                    ui.label("This book has no files EchoBook can open.");
+                }
+            }
+        }
+        action
+    }
+}
+
+/// How far through the book the user is, and in words.
+fn progress_text(d: &ItemDetail) -> Option<(f32, String)> {
+    let p = d.progress.as_ref()?;
+    Some(if p.finished {
+        (1.0, "Finished".to_string())
+    } else if d.summary.kind.has_audio() && p.current_secs > 0.0 && p.duration_secs > 0.0 {
+        let left = (p.duration_secs - p.current_secs).max(0.0);
+        (
+            p.progress as f32,
+            format!(
+                "{}% listened · {} left",
+                (p.progress * 100.0).round(),
+                clock((left * 1000.0) as u64)
+            ),
+        )
+    } else {
+        let f = p.ebook_progress.unwrap_or(p.progress);
+        (f as f32, format!("{}% read", (f * 100.0).round()))
+    })
+}
+
+/// "MP3 · 12 files · EPUB".
+fn formats_line(d: &ItemDetail) -> String {
+    let mut parts = Vec::new();
+    if let Some(first) = d.tracks.first() {
+        let ext = first.extension().to_uppercase();
+        parts.push(if d.tracks.len() == 1 {
+            ext
+        } else {
+            format!("{ext} · {} files", d.tracks.len())
+        });
+    }
+    if let Some(e) = &d.ebook {
+        parts.push(e.extension().to_uppercase());
+    }
+    let size: u64 = d
+        .tracks
+        .iter()
+        .chain(d.ebook.iter())
+        .filter_map(|f| f.size)
+        .sum();
+    if size > 0 {
+        parts.push(format!("{:.1} MB", size as f64 / 1_000_000.0));
+    }
+    parts.join(" · ")
 }
 
 /// Descriptions often come as HTML; show the text.
@@ -689,5 +1014,42 @@ mod tests {
             strip_tags("<p>Breq &amp; <b>Seivarden</b></p>"),
             "Breq & Seivarden"
         );
+    }
+
+    fn item(title: &str, series: Option<&str>) -> ItemSummary {
+        ItemSummary {
+            id: title.into(),
+            library_id: "l".into(),
+            title: title.into(),
+            subtitle: None,
+            authors: String::new(),
+            narrators: String::new(),
+            series: series.map(Into::into),
+            kind: ItemKind::Ebook,
+            duration_secs: None,
+            ebook_format: None,
+            has_cover: false,
+        }
+    }
+
+    #[test]
+    fn an_authors_books_group_by_series() {
+        let items = [
+            item("Solo", None),
+            item("A1", Some("Radch #1")),
+            item("B1", Some("Other #1.5")),
+            item("A2", Some("Radch #2")),
+        ];
+        let groups = by_series(&items);
+        let keys: Vec<_> = groups.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+        assert_eq!(
+            keys,
+            [
+                (Some("Radch".into()), 2),
+                (Some("Other".into()), 1),
+                (None, 1)
+            ]
+        );
+        assert_eq!(series_name("Dune #x"), "Dune #x");
     }
 }

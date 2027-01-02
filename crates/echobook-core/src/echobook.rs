@@ -15,6 +15,8 @@
 //!
 //! Tokens are [`Secret`]s and never appear in `Debug` output, errors or logs.
 
+mod library;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -29,8 +31,9 @@ use crate::error::{Error, Result};
 use crate::meta::{Platform, ServerMeta};
 use crate::secret::Secret;
 use crate::source::{
-    AccountInfo, Challenge, DeviceSession, Library, LibrarySource, ServerStatus, SignInStep,
-    SourceKind,
+    AccountInfo, Bookmark, Browse, Challenge, ContinueItem, DeviceSession, Group, ItemDetail,
+    ItemSummary, Library, LibrarySource, ListenSync, MediaFile, MediaProgress, Page, PlaySession,
+    ProgressUpdate, SearchResults, ServerStatus, SignInStep, SourceKind,
 };
 use crate::store::SecretStore;
 
@@ -117,6 +120,8 @@ pub struct EchoBookSource {
     auth: Mutex<TokenState>,
     /// A problem saving the refresh token, for the UI to show once.
     storage_warning: Mutex<Option<String>>,
+    /// Progress and track lists seen lately (see [`library`]).
+    seen: Mutex<library::Seen>,
 }
 
 impl EchoBookSource {
@@ -130,6 +135,7 @@ impl EchoBookSource {
             store,
             auth: Mutex::new(TokenState::default()),
             storage_warning: Mutex::new(None),
+            seen: Mutex::new(library::Seen::default()),
         })
     }
 
@@ -459,5 +465,87 @@ impl LibrarySource for EchoBookSource {
             self.http
                 .delete(&format!("api/v1/me/sessions/{id}"), Some(t))
         })
+    }
+
+    fn items(
+        &self,
+        library_id: &str,
+        browse: &Browse,
+        page: usize,
+        per_page: usize,
+    ) -> Result<Page<ItemSummary>> {
+        self.book_list(library_id, browse, page, per_page)
+    }
+
+    fn authors(&self, library_id: &str) -> Result<Vec<Group>> {
+        self.author_list(library_id)
+    }
+
+    fn series(&self, library_id: &str) -> Result<Vec<Group>> {
+        self.series_list(library_id)
+    }
+
+    fn continue_items(&self, limit: usize) -> Result<Vec<ContinueItem>> {
+        self.continue_list(limit)
+    }
+
+    fn recent_items(&self, library_id: &str, limit: usize) -> Result<Vec<ItemSummary>> {
+        self.recent_books(library_id, limit)
+    }
+
+    fn search(&self, library_id: &str, query: &str) -> Result<SearchResults> {
+        self.find(library_id, query)
+    }
+
+    fn item(&self, id: &str) -> Result<ItemDetail> {
+        self.book(id)
+    }
+
+    fn cover(&self, item_id: &str) -> Result<Vec<u8>> {
+        self.cover_bytes(item_id)
+    }
+
+    fn download(
+        &self,
+        file: &MediaFile,
+        dest: &std::path::Path,
+        progress: &dyn Fn(u64, Option<u64>),
+    ) -> Result<()> {
+        self.fetch(file, dest, progress)
+    }
+
+    fn start_playback(&self, item_id: &str, _device_name: &str) -> Result<PlaySession> {
+        self.listen(item_id)
+    }
+
+    fn sync_playback(&self, session_id: &str, sync: &ListenSync) -> Result<()> {
+        self.listened(session_id, sync)
+    }
+
+    fn close_playback(&self, session_id: &str, sync: Option<&ListenSync>) -> Result<()> {
+        match sync {
+            Some(sync) => self.listened(session_id, sync),
+            None => Ok(()),
+        }
+    }
+
+    fn progress(&self, item_id: &str) -> Result<Option<MediaProgress>> {
+        self.book_progress(item_id)
+    }
+
+    fn update_progress(&self, item_id: &str, update: &ProgressUpdate) -> Result<()> {
+        self.save_progress(item_id, update)
+    }
+
+    fn bookmarks(&self, item_id: &str) -> Result<Vec<Bookmark>> {
+        self.audio_bookmarks(item_id)
+    }
+
+    fn add_bookmark(&self, item_id: &str, time_secs: f64, title: &str) -> Result<Bookmark> {
+        self.bookmark(item_id, time_secs, title)
+    }
+
+    fn remove_bookmark(&self, item_id: &str, time_secs: f64) -> Result<()> {
+        self.unbookmark(item_id, time_secs)
     }
 }
