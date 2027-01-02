@@ -30,6 +30,9 @@ pub enum Error {
     /// The secure store (keychain) failed.
     #[error("Couldn't use the secure store: {0}")]
     Storage(String),
+    /// A downloaded update failed verification (no checksum, or it didn't match) and was deleted.
+    #[error("The update couldn't be verified and was discarded: {0}")]
+    Verify(String),
     /// This kind of server can't do that.
     #[error("This server doesn't support {0}.")]
     Unsupported(&'static str),

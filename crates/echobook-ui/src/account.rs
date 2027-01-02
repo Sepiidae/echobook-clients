@@ -108,6 +108,9 @@ pub struct Services {
     /// Whether the network now is metered (mobile data). The Android app asks the system; the
     /// desktop says no.
     pub metered: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The app's data folder, where the update settings and downloaded updates live. `None` when
+    /// nothing is saved between runs.
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl Services {
@@ -126,6 +129,7 @@ impl Services {
             progress: ProgressQueue::load(data_dir),
             sync: SyncStore::load(data_dir),
             metered: Arc::new(|| false),
+            data_dir: Some(data_dir.to_path_buf()),
         }
     }
 
@@ -146,6 +150,7 @@ impl Services {
             progress: ProgressQueue::in_memory(),
             sync: SyncStore::in_memory(),
             metered: Arc::new(|| false),
+            data_dir: None,
         }
     }
 }
