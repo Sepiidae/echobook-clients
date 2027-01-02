@@ -1,0 +1,9 @@
+{
+  "product": "EchoBook apps (desktop and Android)",
+  "compatibility": {
+    "API": "/api/v1 (checked at sign-in by ServerMeta::compatibility)",
+    "Minimum server": "0.4.0 (the oldest server this release was tested with)",
+    "Other sources": "OPDS, Kavita, Komga, Calibre and Jellyfin libraries don't need an EchoBook server",
+    "Tested with": "the platform release in Sepiidae/echobook docs/releases/COMPATIBILITY.md that lists this version"
+  }
+}
