@@ -735,10 +735,14 @@ impl LibrarySource for OpdsSource {
             });
         }
         crate::download::ranged_download(dest, file.size, progress, &|from, to| {
-            self.authed_send(&file.url, |r| {
-                r.header(RANGE, format!("bytes={from}-{to}"))
-                    .timeout(CHUNK_TIMEOUT)
-            })
+            self.fetch_range(file, from, to)
+        })
+    }
+
+    fn fetch_range(&self, file: &MediaFile, from: u64, to: u64) -> Result<Response> {
+        self.authed_send(&file.url, |r| {
+            r.header(RANGE, format!("bytes={from}-{to}"))
+                .timeout(CHUNK_TIMEOUT)
         })
     }
 

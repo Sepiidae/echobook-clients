@@ -7,6 +7,8 @@
     package="com.sepiidae.echobook">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Metered or not, for "background downloads only on Wi-Fi". -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />

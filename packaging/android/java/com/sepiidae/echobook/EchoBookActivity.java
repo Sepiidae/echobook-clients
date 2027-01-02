@@ -223,6 +223,24 @@ public class EchoBookActivity extends NativeActivity {
         });
     }
 
+    /**
+     * Called from Rust: whether the active network is metered (mobile data, a metered hotspot).
+     * With "Wi-Fi only" on, background downloads wait while it is. No network counts as metered.
+     */
+    public static boolean isMetered() {
+        final EchoBookActivity a = current;
+        if (a == null) {
+            return false;
+        }
+        try {
+            android.net.ConnectivityManager cm =
+                (android.net.ConnectivityManager) a.getSystemService(Context.CONNECTIVITY_SERVICE);
+            return cm == null || cm.isActiveNetworkMetered();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     /** Called from Rust: Back on the top screen leaves the app without closing it. */
     public static void moveToBack() {
         final EchoBookActivity a = current;

@@ -17,6 +17,7 @@ pub mod mp4;
 pub mod output;
 pub mod remote;
 pub mod source;
+pub mod stream;
 
 pub use book::{AudioBook, Chapter, Track};
 pub use engine::{Engine, Opener, State, Status};

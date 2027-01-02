@@ -286,6 +286,12 @@ impl AudioSession {
                 self.scrubber(ui);
                 self.transport(ui);
                 self.speed_and_sleep(ui, entitlements);
+                if status.buffering {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Buffering…");
+                    });
+                }
                 if let Some(err) = &status.error {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }

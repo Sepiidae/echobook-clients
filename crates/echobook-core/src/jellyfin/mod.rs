@@ -804,19 +804,17 @@ impl LibrarySource for JellyfinSource {
         Ok(bytes.to_vec())
     }
 
-    fn download(
+    fn fetch_range(
         &self,
         file: &MediaFile,
-        dest: &std::path::Path,
-        progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<()> {
-        crate::download::ranged_download(dest, file.size, progress, &|from, to| {
-            let req = self
-                .authed(Method::GET, &file.url)?
-                .header(RANGE, format!("bytes={from}-{to}"))
-                .timeout(CHUNK_TIMEOUT);
-            self.send(req)
-        })
+        from: u64,
+        to: u64,
+    ) -> Result<reqwest::blocking::Response> {
+        let req = self
+            .authed(Method::GET, &file.url)?
+            .header(RANGE, format!("bytes={from}-{to}"))
+            .timeout(CHUNK_TIMEOUT);
+        self.send(req)
     }
 
     fn start_playback(&self, item_id: &str, _device_name: &str) -> Result<PlaySession> {

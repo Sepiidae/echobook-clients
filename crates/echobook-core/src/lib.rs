@@ -27,7 +27,9 @@ pub mod progress;
 pub mod recents;
 pub mod secret;
 pub mod source;
+pub mod storage;
 pub mod store;
+pub mod stream;
 pub mod sync;
 pub mod task;
 

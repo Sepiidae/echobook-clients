@@ -19,7 +19,7 @@ pub use account::{FilePicker, Services};
 
 use account::{Connected, Flow, FlowEvent};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browse::BrowseAction;
@@ -153,6 +153,13 @@ pub struct EchoBookUi {
     last_sync: Option<Instant>,
     /// The active account's server can't list changes; don't ask again this session.
     sync_unsupported: bool,
+    /// Last use and pins of the books in the offline cache.
+    cache_index: Option<echobook_core::storage::CacheIndex>,
+    last_evict: Option<Instant>,
+    /// Bytes in the cache, and when they were counted.
+    storage_used: Option<(Instant, u64)>,
+    /// The "Wi-Fi only" setting, shared with the downloaders.
+    wifi_only: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A whole book being downloaded to keep on the device.
@@ -197,6 +204,10 @@ impl EchoBookUi {
             syncing: None,
             last_sync: None,
             sync_unsupported: false,
+            cache_index: None,
+            last_evict: None,
+            storage_used: None,
+            wifi_only: Arc::new(std::sync::atomic::AtomicBool::new(prefs.wifi_only)),
         }
     }
 
@@ -619,6 +630,7 @@ impl EchoBookUi {
         }
         self.poll_fetching(ctx);
         self.poll_offline();
+        self.enforce_budget(false);
         self.flush_progress(ctx);
         self.sync_changes(ctx);
         if let Some(task) = &mut self.bookmarking
@@ -974,29 +986,23 @@ impl EchoBookUi {
                     self.open_remote_ebook(&account, &detail, path);
                     return;
                 }
-                let progress = Arc::new(Mutex::new((0, file.size)));
-                let (p, dest, ctx2) = (progress.clone(), path.clone(), ctx.clone());
-                let s = source.clone();
-                let task = Task::spawn(
-                    {
-                        let ctx = ctx.clone();
-                        move || ctx.request_repaint()
-                    },
-                    move || {
-                        s.download(&file, &dest, &|done, total| {
-                            *p.lock().unwrap_or_else(|e| e.into_inner()) = (done, total);
-                            ctx2.request_repaint();
-                        })
-                    },
+                let ctx2 = ctx.clone();
+                // Fetching what the user asked to read is never held back for Wi-Fi.
+                let fetcher = echobook_core::download::TrackFetcher::start(
+                    source.clone(),
+                    vec![file],
+                    vec![path.clone()],
+                    0,
+                    move || ctx2.request_repaint(),
                 );
+                self.touch_cache(&path);
                 self.fetching = Some((
                     source,
                     account,
                     Fetching::Ebook {
                         detail,
                         path,
-                        task,
-                        progress,
+                        fetcher,
                     },
                 ));
                 return;
@@ -1097,11 +1103,19 @@ impl EchoBookUi {
         if files.is_empty() {
             return;
         }
+        if let Some(p) = paths.first() {
+            let now = echobook_core::progress::now_ms();
+            self.cache_index().pin(p, true, now);
+        }
         let ctx = ctx.clone();
-        let fetcher =
-            echobook_core::download::TrackFetcher::start(source, files, paths, 0, move || {
-                ctx.request_repaint()
-            });
+        let fetcher = echobook_core::download::TrackFetcher::start_with(
+            source,
+            files,
+            paths,
+            0,
+            self.fetch_policy(),
+            move || ctx.request_repaint(),
+        );
         self.offline_jobs.push(OfflineJob {
             account,
             detail,
@@ -1176,11 +1190,109 @@ impl EchoBookUi {
             .cloned()
             .collect();
         for item in items {
+            self.cache_index()
+                .pin(&item.path, false, echobook_core::progress::now_ms());
             for f in std::iter::once(&item.path).chain(item.audio.iter()) {
                 let _ = std::fs::remove_file(f);
             }
             let _ = self.services.recents.remove(&item.path);
         }
+        self.storage_used = None;
+    }
+
+    /// The cache's index of books (last use, pins), for the cache folder in use.
+    fn cache_index(&mut self) -> &mut echobook_core::storage::CacheIndex {
+        let root = &self.services.cache_dir;
+        if self.cache_index.as_ref().is_none_or(|i| i.root() != root) {
+            self.cache_index = Some(echobook_core::storage::CacheIndex::load(root));
+        }
+        self.cache_index.as_mut().expect("loaded")
+    }
+
+    /// A book in the cache was opened now (for least-recently-used eviction).
+    fn touch_cache(&mut self, file: &std::path::Path) {
+        let now = echobook_core::progress::now_ms();
+        self.cache_index().touch(file, now);
+    }
+
+    /// When background downloads may run: always, unless the user chose Wi-Fi only and the
+    /// network is metered. What is being listened to is always fetched.
+    fn fetch_policy(&self) -> echobook_core::download::FetchPolicy {
+        let wifi_only = self.wifi_only.clone();
+        let metered = self.services.metered.clone();
+        echobook_core::download::FetchPolicy {
+            background: Arc::new(move || {
+                !(wifi_only.load(std::sync::atomic::Ordering::Relaxed) && metered())
+            }),
+        }
+    }
+
+    /// Keep the streamed books inside the budget now and then. The book playing, books being
+    /// downloaded and pinned downloads stay.
+    fn enforce_budget(&mut self, force: bool) {
+        if !force
+            && self
+                .last_evict
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.last_evict = Some(Instant::now());
+        self.storage_used = None;
+        let budget_mb = self.prefs.cache_budget_mb;
+        if budget_mb == 0 {
+            return;
+        }
+        let protect = self.protected_cache();
+        let removed = self.cache_index().evict(budget_mb * 1024 * 1024, &protect);
+        self.forget_removed(&removed);
+    }
+
+    fn protected_cache(&self) -> Vec<PathBuf> {
+        let mut protect: Vec<PathBuf> = Vec::new();
+        if let Some(r) = &self.remote {
+            protect.extend(r.key.parent().map(|p| p.to_path_buf()));
+        }
+        for j in &self.offline_jobs {
+            protect.extend(
+                j.fetcher
+                    .paths()
+                    .iter()
+                    .filter_map(|p| p.parent())
+                    .map(|p| p.to_path_buf()),
+            );
+        }
+        protect
+    }
+
+    /// Recent items whose files were evicted from the cache.
+    fn forget_removed(&mut self, removed: &[PathBuf]) {
+        if removed.is_empty() {
+            return;
+        }
+        let gone: Vec<PathBuf> = self
+            .services
+            .recents
+            .list()
+            .iter()
+            .filter(|i| removed.iter().any(|d| i.path.starts_with(d)))
+            .map(|i| i.path.clone())
+            .collect();
+        for p in gone {
+            let _ = self.services.recents.remove(&p);
+        }
+    }
+
+    /// Bytes in the cache, counted at most every few seconds.
+    fn storage_used(&mut self) -> u64 {
+        if let Some((t, n)) = self.storage_used
+            && t.elapsed() < Duration::from_secs(5)
+        {
+            return n;
+        }
+        let n = self.cache_index().usage().iter().map(|b| b.bytes).sum();
+        self.storage_used = Some((Instant::now(), n));
+        n
     }
 
     /// Pick up a download or play session being prepared.
@@ -1192,25 +1304,25 @@ impl EchoBookUi {
             Fetching::Ebook {
                 detail,
                 path,
-                mut task,
-                progress,
-            } => match task.poll() {
-                None => {
+                fetcher,
+            } => match fetcher.state(0) {
+                echobook_core::download::TrackState::Done => {
+                    self.open_remote_ebook(&account, &detail, path)
+                }
+                echobook_core::download::TrackState::Failed(e) => {
+                    self.pending_place = None;
+                    self.notice = Some(format!("Couldn't download the ebook: {e}"));
+                }
+                _ => {
                     self.fetching = Some((
                         source,
                         account,
                         Fetching::Ebook {
                             detail,
                             path,
-                            task,
-                            progress,
+                            fetcher,
                         },
                     ))
-                }
-                Some(Ok(())) => self.open_remote_ebook(&account, &detail, path),
-                Some(Err(e)) => {
-                    self.pending_place = None;
-                    self.notice = Some(format!("Couldn't download the ebook: {e}"));
                 }
             },
             Fetching::Session {
@@ -1250,11 +1362,15 @@ impl EchoBookUi {
                         .collect();
                     let first = remote::locate(&session.tracks, start_secs).track;
                     let ctx2 = ctx.clone();
-                    let fetcher = echobook_core::download::TrackFetcher::start(
+                    if let Some(p) = paths.first() {
+                        self.touch_cache(p);
+                    }
+                    let fetcher = echobook_core::download::TrackFetcher::start_with(
                         source.clone(),
                         session.tracks.clone(),
                         paths,
                         first,
+                        self.fetch_policy(),
                         move || ctx2.request_repaint(),
                     );
                     self.fetching = Some((
@@ -1275,7 +1391,11 @@ impl EchoBookUi {
                 fetcher,
                 first,
             } => match fetcher.state(first) {
-                echobook_core::download::TrackState::Done => {
+                // Play as soon as the first bytes are in; the rest streams in behind.
+                echobook_core::download::TrackState::Done
+                | echobook_core::download::TrackState::Downloading { .. }
+                    if fetcher.has_data(first) =>
+                {
                     self.play_remote(source, account, session, start_secs, fetcher)
                 }
                 echobook_core::download::TrackState::Failed(e) => {
@@ -1756,9 +1876,55 @@ impl EchoBookUi {
 
     fn downloads(&mut self, ui: &mut Ui) {
         ui.heading("Downloads");
+        let used = self.storage_used();
+        let budget = self.prefs.cache_budget_mb;
+        ui.label(
+            RichText::new(if budget == 0 {
+                format!(
+                    "Using {} on this device",
+                    echobook_core::storage::format_bytes(used)
+                )
+            } else {
+                format!(
+                    "Using {} on this device. Streamed books are kept up to {}; downloads are \
+                     kept until you remove them.",
+                    echobook_core::storage::format_bytes(used),
+                    echobook_core::storage::format_bytes(budget * 1024 * 1024)
+                )
+            })
+            .weak(),
+        );
+        if let Some(r) = &self.remote
+            && !r.fetcher.all_done()
+        {
+            card(ui, |ui| {
+                ui.label(RichText::new(&r.session.title).strong());
+                let (done, total) = r.fetcher.totals();
+                if let Some(t) = total.filter(|t| *t > 0) {
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / t as f32)
+                            .desired_height(4.0)
+                            .show_percentage(),
+                    );
+                }
+                ui.label(
+                    r.fetcher
+                        .describe()
+                        .unwrap_or_else(|| "Caching while you listen".into()),
+                );
+            });
+        }
         for job in &self.offline_jobs {
             card(ui, |ui| {
                 ui.label(RichText::new(&job.detail.summary.title).strong());
+                let (done, total) = job.fetcher.totals();
+                if let Some(t) = total.filter(|t| *t > 0) {
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / t as f32)
+                            .desired_height(4.0)
+                            .show_percentage(),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
@@ -1862,6 +2028,7 @@ impl EchoBookUi {
                 }
             }
         });
+        self.storage_settings(ui);
         card(ui, |ui| {
             ui.label(RichText::new("Supporter").strong());
             if self.entitlements.is_supporter() {
@@ -1894,6 +2061,79 @@ impl EchoBookUi {
                 "https://github.com/Sepiidae/echobook-clients",
             );
         });
+    }
+}
+
+impl EchoBookUi {
+    /// Settings → Storage: the cache budget, Wi-Fi only, and clearing streamed books.
+    fn storage_settings(&mut self, ui: &mut Ui) {
+        const BUDGETS: [(u64, &str); 7] = [
+            (1024, "1 GB"),
+            (2 * 1024, "2 GB"),
+            (4 * 1024, "4 GB"),
+            (8 * 1024, "8 GB"),
+            (16 * 1024, "16 GB"),
+            (32 * 1024, "32 GB"),
+            (0, "No limit"),
+        ];
+        let used = self.storage_used();
+        let mut prefs = self.prefs;
+        let mut clear = false;
+        card(ui, |ui| {
+            ui.label(RichText::new("Storage").strong());
+            ui.label(format!(
+                "Books use {} on this device.",
+                echobook_core::storage::format_bytes(used)
+            ));
+            ui.label(
+                RichText::new(
+                    "Books you listen to are saved as they stream, so they play offline later. \
+                     Beyond this size the ones used least recently are removed; books you \
+                     downloaded, and the one playing, always stay.",
+                )
+                .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Keep streamed books up to");
+                for (mb, label) in BUDGETS {
+                    ui.selectable_value(&mut prefs.cache_budget_mb, mb, label);
+                }
+            });
+            if self.platform == Platform::Mobile {
+                ui.checkbox(
+                    &mut prefs.wifi_only,
+                    "Download in the background only on Wi-Fi",
+                )
+                .on_hover_text(
+                    "On mobile data, only what you're listening to is fetched; the rest of the \
+                     book waits for Wi-Fi.",
+                );
+            }
+            clear = ui.button("🗑 Remove streamed books").clicked();
+        });
+        if prefs != self.prefs {
+            let smaller = prefs.cache_budget_mb != self.prefs.cache_budget_mb;
+            self.prefs = prefs;
+            self.wifi_only
+                .store(prefs.wifi_only, std::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = self.services.recents.set_prefs(self.prefs) {
+                self.notice = Some(format!("Couldn't save the setting: {e}"));
+            }
+            if smaller {
+                self.enforce_budget(true);
+            }
+        }
+        if clear {
+            let protect = self.protected_cache();
+            let removed = self.cache_index().clear_unpinned(&protect);
+            self.forget_removed(&removed);
+            self.storage_used = None;
+            self.notice = Some(format!(
+                "Removed {} streamed book{}.",
+                removed.len(),
+                if removed.len() == 1 { "" } else { "s" }
+            ));
+        }
     }
 }
 
@@ -2185,6 +2425,19 @@ mod tests {
         });
         assert_eq!(app.audio.as_ref().unwrap().book.chapters[0].title, "Only");
         assert_eq!(app.audio.as_ref().unwrap().position().ms, 500);
+        // The streamed track decodes (on its own thread) and plays on from there.
+        {
+            let mut e = app.audio.as_ref().unwrap().player.engine();
+            e.play();
+            let mut buf = vec![0.0; 800];
+            let end = Instant::now() + Duration::from_secs(10);
+            while e.position_ms() < 700 {
+                assert!(Instant::now() < end, "the streamed track never played");
+                e.render(&mut buf);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(e.status().error.is_none());
+        }
         frame(&mut app, &ctx, 1024.0);
         app.end_remote();
         for _ in 0..200 {

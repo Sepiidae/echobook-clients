@@ -575,15 +575,29 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
         Err(Error::Unsupported("covers yet"))
     }
 
+    /// One HTTP request for bytes `from..=to` of `file`, signed in only when the file is on this
+    /// server. A server that ignores Range answers `200` with the whole file. This is what both
+    /// [`LibrarySource::download`] and the streaming cache ([`crate::stream`]) build on.
+    fn fetch_range(
+        &self,
+        _file: &MediaFile,
+        _from: u64,
+        _to: u64,
+    ) -> Result<reqwest::blocking::Response> {
+        Err(Error::Unsupported("downloads yet"))
+    }
+
     /// Fetch `file` to `dest`. A partial `dest` left by an earlier attempt is resumed with an HTTP
     /// Range request. `progress` is told bytes done and the total, when known.
     fn download(
         &self,
-        _file: &MediaFile,
-        _dest: &std::path::Path,
-        _progress: &dyn Fn(u64, Option<u64>),
+        file: &MediaFile,
+        dest: &std::path::Path,
+        progress: &dyn Fn(u64, Option<u64>),
     ) -> Result<()> {
-        Err(Error::Unsupported("downloads yet"))
+        crate::download::ranged_download(dest, file.size, progress, &|from, to| {
+            self.fetch_range(file, from, to)
+        })
     }
 
     /// Start listening to a book: the server opens a play session and says which tracks to play.

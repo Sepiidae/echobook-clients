@@ -505,13 +505,13 @@ impl LibrarySource for EchoBookSource {
         self.cover_bytes(item_id)
     }
 
-    fn download(
+    fn fetch_range(
         &self,
         file: &MediaFile,
-        dest: &std::path::Path,
-        progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<()> {
-        self.fetch(file, dest, progress)
+        from: u64,
+        to: u64,
+    ) -> Result<reqwest::blocking::Response> {
+        self.ranged_get(file, from, to)
     }
 
     fn start_playback(&self, item_id: &str, _device_name: &str) -> Result<PlaySession> {

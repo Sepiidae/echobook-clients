@@ -40,7 +40,6 @@
 
 pub mod models;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use reqwest::Method;
@@ -728,32 +727,30 @@ impl LibrarySource for KomgaSource {
         })
     }
 
-    fn download(
+    fn fetch_range(
         &self,
         file: &MediaFile,
-        dest: &Path,
-        progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<()> {
+        from: u64,
+        to: u64,
+    ) -> Result<reqwest::blocking::Response> {
         // Only this server's own URLs get the sign-in (`Http::request` refuses other hosts).
-        crate::download::ranged_download(dest, file.size, progress, &|from, to| {
-            self.authed(|c| {
-                let req = self
-                    .http
-                    .request(Method::GET, &file.url)?
-                    .header(RANGE, format!("bytes={from}-{to}"))
-                    .timeout(CHUNK_TIMEOUT);
-                self.http
-                    .send(Self::with_auth(req, c))
-                    .map_err(|e| match e {
-                        Error::Api { status: 403, .. } => Error::Api {
-                            status: 403,
-                            detail: "Your Komga account isn't allowed to download books. An \
-                                 administrator can allow it in Komga's user settings."
-                                .into(),
-                        },
-                        other => not_found(other),
-                    })
-            })
+        self.authed(|c| {
+            let req = self
+                .http
+                .request(Method::GET, &file.url)?
+                .header(RANGE, format!("bytes={from}-{to}"))
+                .timeout(CHUNK_TIMEOUT);
+            self.http
+                .send(Self::with_auth(req, c))
+                .map_err(|e| match e {
+                    Error::Api { status: 403, .. } => Error::Api {
+                        status: 403,
+                        detail: "Your Komga account isn't allowed to download books. An \
+                             administrator can allow it in Komga's user settings."
+                            .into(),
+                    },
+                    other => not_found(other),
+                })
         })
     }
 

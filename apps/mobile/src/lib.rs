@@ -126,6 +126,10 @@ fn run(
                 None => Services::in_memory(platform),
             };
             services.pick_files = pick_files;
+            #[cfg(target_os = "android")]
+            {
+                services.metered = std::sync::Arc::new(android::is_metered);
+            }
             let ui = EchoBookUi::new(Platform::Mobile, Entitlements::free(), None, services);
             Ok(Box::new(App {
                 ui,

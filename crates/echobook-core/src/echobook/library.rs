@@ -30,7 +30,7 @@ use crate::api::library::{
     PersonOut, ProgressConflict, ProgressIn, ProgressOut, SeriesOut,
 };
 use crate::date::parse_rfc3339_ms;
-use crate::download::{CHUNK_TIMEOUT, ranged_download};
+use crate::download::CHUNK_TIMEOUT;
 use crate::error::{Error, Result};
 use crate::progress::{epub_cfi, page_from_location, spine_from_cfi};
 use crate::source::{
@@ -491,22 +491,20 @@ impl EchoBookSource {
         })
     }
 
-    pub(super) fn fetch(
+    pub(super) fn ranged_get(
         &self,
         file: &MediaFile,
-        dest: &std::path::Path,
-        progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<()> {
-        ranged_download(dest, file.size, progress, &|start, end| {
-            self.authed(|t| {
-                let req = self
-                    .http
-                    .request(Method::GET, &file.url)?
-                    .header(RANGE, format!("bytes={start}-{end}"))
-                    .timeout(CHUNK_TIMEOUT)
-                    .bearer_auth(t.expose());
-                self.http.send(req)
-            })
+        start: u64,
+        end: u64,
+    ) -> Result<reqwest::blocking::Response> {
+        self.authed(|t| {
+            let req = self
+                .http
+                .request(Method::GET, &file.url)?
+                .header(RANGE, format!("bytes={start}-{end}"))
+                .timeout(CHUNK_TIMEOUT)
+                .bearer_auth(t.expose());
+            self.http.send(req)
         })
     }
 
