@@ -116,6 +116,19 @@ mod tests {
     }
 
     #[test]
+    fn rfc3339_server_times() {
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01Z"), Some(1000));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01.123456Z"), Some(1123));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(
+            parse_rfc3339_ms("1970-01-01T00:00:00.5-00:30"),
+            Some(1_800_500)
+        );
+        assert_eq!(parse_rfc3339_ms("2027-01-01"), None);
+        assert_eq!(parse_rfc3339_ms("nope"), None);
+    }
+
+    #[test]
     fn invalid_dates() {
         assert_eq!(parse_ymd("2027-02-29"), None);
         assert_eq!(parse_ymd("2027-13-01"), None);

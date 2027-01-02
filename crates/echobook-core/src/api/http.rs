@@ -95,6 +95,15 @@ impl Http {
         self.execute(Method::POST, path, bearer, Some(body))
     }
 
+    pub fn put<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: Option<&Secret>,
+        body: &B,
+    ) -> Result<T> {
+        self.execute(Method::PUT, path, bearer, Some(body))
+    }
+
     pub fn delete(&self, path: &str, bearer: Option<&Secret>) -> Result<()> {
         self.execute(Method::DELETE, path, bearer, None::<&()>)
     }
@@ -180,9 +189,15 @@ impl Http {
     /// Send `req`. A successful response is returned unread (for downloads); anything else
     /// becomes an [`Error`].
     pub fn send(&self, req: RequestBuilder) -> Result<Response> {
+        self.send_keeping(req, &[])
+    }
+
+    /// [`Http::send`], but an answer with one of the `keep` statuses (such as a 409 whose body
+    /// says what the server has) is returned unread, like a success.
+    pub fn send_keeping(&self, req: RequestBuilder, keep: &[u16]) -> Result<Response> {
         let resp = req.send().map_err(|e| Error::Network(error_chain(&e)))?;
         let status = resp.status();
-        if status.is_success() {
+        if status.is_success() || keep.contains(&status.as_u16()) {
             return Ok(resp);
         }
         let retry_after = resp
@@ -232,6 +247,76 @@ impl Http {
         }
         Ok(())
     }
+}
+
+/// How much of a file one download request asks for.
+pub const DOWNLOAD_CHUNK: u64 = 8 * 1024 * 1024;
+/// How long one chunk may take.
+pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Fetch a file to `dest` in [`DOWNLOAD_CHUNK`]-sized HTTP Range requests, resuming a
+/// `<dest>.part` left by an earlier attempt. `fetch(start, end)` sends one request for the
+/// inclusive byte range. A server that ignores Range sends the whole file in one answer, which
+/// is fine too. `size` is the file's size if known; `progress` is told bytes done and the total.
+pub fn download_resumable(
+    dest: &std::path::Path,
+    size: Option<u64>,
+    progress: &dyn Fn(u64, Option<u64>),
+    fetch: impl Fn(u64, u64) -> Result<Response>,
+) -> Result<()> {
+    use std::io::Write;
+    let storage = |e: std::io::Error| Error::Storage(e.to_string());
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(storage)?;
+    }
+    let part = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download")
+    ));
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut total = size;
+    loop {
+        if total.is_some_and(|t| have >= t) {
+            break;
+        }
+        let resp = match fetch(have, have + DOWNLOAD_CHUNK - 1) {
+            // Asked for bytes past the end: the file is complete.
+            Err(Error::Api { status: 416, .. }) if have > 0 => break,
+            other => other?,
+        };
+        let ranged = resp.status() == StatusCode::PARTIAL_CONTENT;
+        if ranged {
+            total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|n| n.parse().ok())
+                .or(total);
+        } else {
+            // The server ignored the Range: this is the whole file, from the start.
+            have = 0;
+            total = resp.content_length().or(total);
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(ranged)
+            .write(true)
+            .truncate(!ranged)
+            .open(&part)
+            .map_err(storage)?;
+        let bytes = resp.bytes().map_err(|e| Error::Network(error_chain(&e)))?;
+        out.write_all(&bytes).map_err(storage)?;
+        out.flush().map_err(storage)?;
+        have += bytes.len() as u64;
+        progress(have, total);
+        if !ranged || bytes.is_empty() || total.is_none() {
+            break;
+        }
+    }
+    std::fs::rename(&part, dest).map_err(storage)
 }
 
 /// A short plain-text error body ("Library not found"), as some servers send. HTML pages and
