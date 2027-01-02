@@ -35,11 +35,13 @@ struct SyncState {
 pub struct Applied {
     pub progress: Vec<MediaProgress>,
     pub annotations: Vec<Annotation>,
+    /// Books taken off Continue elsewhere: item id, and when (ms since the epoch).
+    pub hidden: Vec<(String, i64)>,
 }
 
 impl Applied {
     pub fn is_empty(&self) -> bool {
-        self.progress.is_empty() && self.annotations.is_empty()
+        self.progress.is_empty() && self.annotations.is_empty() && self.hidden.is_empty()
     }
 
     /// Whether anything about `item_id` changed.
@@ -100,6 +102,7 @@ impl SyncStore {
             applied.annotations.retain(|b| b.id != a.id);
             applied.annotations.push(a);
         }
+        applied.hidden = changes.hidden;
         if changes.cursor.is_some() {
             state.cursor = changes.cursor;
         }
@@ -167,6 +170,7 @@ mod tests {
                 Changes {
                     progress: vec![progress("a", 10), progress("b", 20), progress("a", 15)],
                     annotations: vec![note("n1", 5)],
+                    hidden: Vec::new(),
                     cursor: Some("c1".into()),
                 },
             )
@@ -184,6 +188,7 @@ mod tests {
                 Changes {
                     progress: vec![progress("b", 20), progress("c", 30)],
                     annotations: vec![note("n1", 5), note("n1", 6)],
+                    hidden: Vec::new(),
                     cursor: Some("c2".into()),
                 },
             )

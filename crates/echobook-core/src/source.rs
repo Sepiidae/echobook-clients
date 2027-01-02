@@ -318,6 +318,8 @@ pub struct Annotation {
 pub struct Changes {
     pub progress: Vec<MediaProgress>,
     pub annotations: Vec<Annotation>,
+    /// Books taken off the Continue shelf elsewhere: item id, and when (ms since the epoch).
+    pub hidden: Vec<(String, i64)>,
     /// Pass back next time. Opaque; the server's cursor may lag, so some changes come twice.
     pub cursor: Option<String>,
 }
@@ -554,6 +556,13 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
     /// Books the user is part way through, in every library, most recently active first.
     fn continue_items(&self, _limit: usize) -> Result<Vec<ContinueItem>> {
         Err(Error::Unsupported("a continue shelf yet"))
+    }
+
+    /// Take a book off the Continue shelf, on every device, until there is newer progress on
+    /// it. Servers that can't do this return [`Error::Unsupported`]; the app then hides the
+    /// book on this device only.
+    fn hide_from_continue(&self, _item_id: &str) -> Result<()> {
+        Err(Error::Unsupported("hiding books from Continue yet"))
     }
 
     /// The books added to a library most recently, newest first.

@@ -489,6 +489,10 @@ impl LibrarySource for EchoBookSource {
         self.continue_list(limit)
     }
 
+    fn hide_from_continue(&self, item_id: &str) -> Result<()> {
+        self.hide_continue(item_id)
+    }
+
     fn recent_items(&self, library_id: &str, limit: usize) -> Result<Vec<ItemSummary>> {
         self.recent_books(library_id, limit)
     }

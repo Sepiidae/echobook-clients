@@ -113,12 +113,45 @@ impl CoverCache {
         if !item.has_cover {
             return None;
         }
+        let disk = self.disk.as_ref().map(|(dir, account)| {
+            echobook_core::download::cache_path(dir, account, &item.id, "cover", "jpg")
+        });
+        let (s, id) = (source.clone(), item.id.clone());
+        self.get_with(ctx, &item.id, move || {
+            load_cover(s.as_ref(), &id, disk.as_deref())
+        })
+    }
+
+    /// The cover kept as `key`, if it has arrived; otherwise starts `load` (on a worker thread,
+    /// within the same limits as server covers) to read the picture's bytes, for a book on this
+    /// device. `load` gives nothing for a book without a cover.
+    pub fn get_local(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        load: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+    ) -> Option<TextureHandle> {
+        self.get_with(ctx, key, move || {
+            let pic = picture::decode_fit(&load()?, THUMB_WIDTH, THUMB_HEIGHT).ok()?;
+            Some(ColorImage::from_rgba_unmultiplied(
+                [pic.width as usize, pic.height as usize],
+                &pic.rgba,
+            ))
+        })
+    }
+
+    fn get_with(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        job: impl FnOnce() -> Option<ColorImage> + Send + 'static,
+    ) -> Option<TextureHandle> {
         let frame = ctx.cumulative_frame_nr();
         if frame != self.frame {
             self.frame = frame;
             self.poll(ctx);
         }
-        match self.slots.get_mut(&item.id) {
+        match self.slots.get_mut(key) {
             Some(Slot::Ready { texture, used, .. }) => {
                 *used = frame;
                 return Some(texture.clone());
@@ -128,16 +161,10 @@ impl CoverCache {
         }
         // When every slot is busy, the next finished fetch repaints and this card asks again.
         if self.loading.len() < MAX_IN_FLIGHT {
-            let disk = self.disk.as_ref().map(|(dir, account)| {
-                echobook_core::download::cache_path(dir, account, &item.id, "cover", "jpg")
-            });
-            let (s, id, ctx2) = (source.clone(), item.id.clone(), ctx.clone());
-            let task = Task::spawn(
-                move || ctx2.request_repaint(),
-                move || load_cover(s.as_ref(), &id, disk.as_deref()),
-            );
-            self.slots.insert(item.id.clone(), Slot::Loading);
-            self.loading.push((item.id.clone(), task));
+            let ctx2 = ctx.clone();
+            let task = Task::spawn(move || ctx2.request_repaint(), job);
+            self.slots.insert(key.to_string(), Slot::Loading);
+            self.loading.push((key.to_string(), task));
         }
         None
     }
@@ -346,27 +373,99 @@ fn kind_icon(kind: ItemKind) -> &'static str {
     }
 }
 
-/// A book card: cover, title, author. `progress` (0–1) draws a bar along the cover's foot.
+/// How far through a book the user is: listening and reading, each 0–1, when known.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Bars {
+    pub listened: Option<f32>,
+    pub read: Option<f32>,
+}
+
+impl Bars {
+    pub const NONE: Bars = Bars {
+        listened: None,
+        read: None,
+    };
+
+    fn is_empty(self) -> bool {
+        self.listened.is_none() && self.read.is_none()
+    }
+
+    /// "Listened 42%, read 17%".
+    pub fn describe(self) -> String {
+        let pct = |f: f32| (f.clamp(0.0, 1.0) * 100.0).round();
+        match (self.listened, self.read) {
+            (Some(l), Some(r)) => format!("Listened {}%, read {}%", pct(l), pct(r)),
+            (Some(l), None) => format!("Listened {}%", pct(l)),
+            (None, Some(r)) => format!("Read {}%", pct(r)),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// The thickness of one progress bar along a cover's foot, and the gap between two.
+const BAR: f32 = 5.0;
+const BAR_GAP: f32 = 2.0;
+
+/// Thin bars along the foot of a cover, left to right: listening on top in the primary colour,
+/// reading below in the tertiary one, each over a track, on a solid strip so they read the same
+/// over any picture.
+fn draw_bars(ui: &Ui, cover: Rect, bars: Bars) {
+    if bars.is_empty() {
+        return;
+    }
+    let s = theme::scheme(ui.visuals().dark_mode);
+    let rows: Vec<(f32, Color32)> = [(bars.listened, s.primary), (bars.read, s.tertiary)]
+        .into_iter()
+        .filter_map(|(f, c)| Some((f?, c)))
+        .collect();
+    let height = rows.len() as f32 * (BAR + BAR_GAP) + BAR_GAP;
+    let strip = Rect::from_min_max(
+        Pos2::new(cover.left(), cover.bottom() - height),
+        cover.right_bottom(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(
+        strip,
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 8,
+            se: 8,
+        },
+        s.surface_container_high,
+    );
+    let inner = strip.shrink2(vec2(6.0, 0.0));
+    for (n, (fraction, colour)) in rows.into_iter().enumerate() {
+        let top = strip.top() + BAR_GAP + n as f32 * (BAR + BAR_GAP);
+        let track = Rect::from_min_size(Pos2::new(inner.left(), top), vec2(inner.width(), BAR));
+        painter.rect_filled(track, CornerRadius::same(2), s.outline_variant);
+        let done = Rect::from_min_size(
+            track.min,
+            vec2(track.width() * fraction.clamp(0.0, 1.0), BAR),
+        );
+        painter.rect_filled(done, CornerRadius::same(2), colour);
+    }
+}
+
+/// A book card: cover, title, author, and the listening and reading bars along the cover's foot.
 pub fn book_card(
     ui: &mut Ui,
     width: f32,
     item: &ItemSummary,
     cover: Option<&TextureHandle>,
-    progress: Option<f32>,
+    bars: Bars,
 ) -> Response {
     let s = theme::scheme(ui.visuals().dark_mode);
     let size = vec2(width, book_card_height(width));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let label = match progress {
-        Some(p) => format!(
-            "{} by {}, {}% done",
-            item.title,
-            item.authors,
-            (p * 100.0).round()
-        ),
-        None if item.authors.is_empty() => item.title.clone(),
-        None => format!("{} by {}", item.title, item.authors),
+    let mut label = if item.authors.is_empty() {
+        item.title.clone()
+    } else {
+        format!("{} by {}", item.title, item.authors)
     };
+    if !bars.is_empty() {
+        label = format!("{label}, {}", bars.describe());
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     if !ui.is_rect_visible(rect) {
         return response;
@@ -406,14 +505,7 @@ pub fn book_card(
         galley,
         s.on_primary_container,
     );
-    if let Some(p) = progress {
-        let bar = Rect::from_min_size(cover_rect.left_bottom() + vec2(0.0, -4.0), vec2(width, 4.0));
-        ui.painter()
-            .rect_filled(bar, CornerRadius::ZERO, s.outline_variant);
-        let done = Rect::from_min_size(bar.min, vec2(width * p.clamp(0.0, 1.0), 4.0));
-        ui.painter()
-            .rect_filled(done, CornerRadius::ZERO, s.primary);
-    }
+    draw_bars(ui, cover_rect, bars);
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(
             cover_rect,
@@ -444,6 +536,41 @@ pub fn book_card(
     ui.painter()
         .galley(Pos2::new(rect.left(), y), detail, s.on_surface_variant);
     response.on_hover_text(label)
+}
+
+/// The cover's area of a book card drawn at `card` (see [`book_card`]).
+pub fn cover_rect(card: Rect) -> Rect {
+    Rect::from_min_size(card.min, vec2(card.width(), card.width() * COVER_RATIO))
+}
+
+/// A small round ✕ over the top-left corner of a card's cover, with a touch target well
+/// beyond the mark. True when pressed. `label` says what it does, for screen readers.
+pub fn remove_button(ui: &mut Ui, card: Rect, id: egui::Id, label: &str) -> bool {
+    const TARGET: f32 = 44.0;
+    const MARK: f32 = 26.0;
+    let s = theme::scheme(ui.visuals().dark_mode);
+    let target = Rect::from_min_size(card.min, Vec2::splat(TARGET));
+    let response = ui.interact(target, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let centre = card.min + Vec2::splat(6.0 + MARK / 2.0);
+    let hot = response.hovered() || response.has_focus();
+    let painter = ui.painter();
+    painter.circle_filled(
+        centre,
+        MARK / 2.0,
+        if hot {
+            s.primary
+        } else {
+            s.surface_container_high
+        },
+    );
+    painter.circle_stroke(centre, MARK / 2.0, Stroke::new(1.0, s.outline));
+    let ink = if hot { s.on_primary } else { s.on_surface };
+    let d = MARK * 0.2;
+    for (a, b) in [(vec2(-d, -d), vec2(d, d)), (vec2(-d, d), vec2(d, -d))] {
+        painter.line_segment([centre + a, centre + b], Stroke::new(2.0, ink));
+    }
+    response.on_hover_text(label).clicked()
 }
 
 /// A card for an author, series or library: a tinted block with the name and a line below.

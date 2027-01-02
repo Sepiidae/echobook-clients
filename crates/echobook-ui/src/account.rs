@@ -53,18 +53,10 @@ fn recent_in(source: &dyn LibrarySource, libraries: &[Library]) -> Result<Vec<It
 }
 
 /// A book on the continue shelf is being listened to when its place is in the audio.
-fn is_listening(c: &ContinueItem) -> bool {
-    c.item.kind.has_audio() && (c.progress.current_secs > 0.0 || !c.item.kind.has_ebook())
-}
-
-fn continue_fraction(c: &ContinueItem) -> f32 {
-    let p = &c.progress;
-    if is_listening(c) && p.duration_secs > 0.0 {
-        (p.current_secs / p.duration_secs) as f32
-    } else {
-        p.ebook_progress.unwrap_or(p.progress) as f32
-    }
-}
+/// Draws the home's Continue row (the app merges this device's books into it), given the
+/// account's covers and server.
+pub(crate) type ContinueRow<'a> =
+    dyn FnMut(&mut Ui, &mut crate::shelf::CoverCache, &Arc<dyn LibrarySource>) + 'a;
 
 /// What the screens need from the device: who we are, where sign-ins are kept, and the saved
 /// accounts.
@@ -107,6 +99,8 @@ pub struct Services {
     /// Cover thumbnails, kept apart from the books so the offline cache's size and eviction
     /// count only books.
     pub covers_dir: std::path::PathBuf,
+    /// Where files picked on a phone are copied (the app's own copies).
+    pub imports_dir: std::path::PathBuf,
     /// Progress not yet sent to a server.
     pub progress: ProgressQueue,
     /// How far each account has synced the server's changes.
@@ -128,6 +122,7 @@ impl Services {
             audio_output: Arc::new(default_output),
             cache_dir: data_dir.join("cache"),
             covers_dir: data_dir.join("covers"),
+            imports_dir: data_dir.join("books"),
             progress: ProgressQueue::load(data_dir),
             sync: SyncStore::load(data_dir),
             metered: Arc::new(|| false),
@@ -146,6 +141,8 @@ impl Services {
             cache_dir: std::env::temp_dir().join(format!("echobook-cache-{}", std::process::id())),
             covers_dir: std::env::temp_dir()
                 .join(format!("echobook-covers-{}", std::process::id())),
+            imports_dir: std::env::temp_dir()
+                .join(format!("echobook-books-{}", std::process::id())),
             progress: ProgressQueue::in_memory(),
             sync: SyncStore::in_memory(),
             metered: Arc::new(|| false),
@@ -839,6 +836,7 @@ impl Connected {
         ui: &mut Ui,
         status: Option<&str>,
         offline: &crate::browse::Offline,
+        continue_row: &mut ContinueRow,
     ) -> Option<crate::browse::BrowseAction> {
         if let Loadable::Ready(status) = &self.status {
             update_banner(ui, &status.compatibility);
@@ -866,37 +864,8 @@ impl Connected {
         let source = self.source.clone();
         let mut open_item: Option<ItemSummary> = None;
 
-        // Continue listening / reading.
-        if let Loadable::Ready(list) = &self.continuing {
-            let (listening, reading): (Vec<&ContinueItem>, Vec<&ContinueItem>) =
-                list.iter().partition(|c| is_listening(c));
-            for (title, shelf) in [
-                ("Continue listening", listening),
-                ("Continue reading", reading),
-            ] {
-                if shelf.is_empty() {
-                    continue;
-                }
-                crate::shelf::shelf_heading(ui, title, false);
-                let items: Vec<ItemSummary> = shelf.iter().map(|c| c.item.clone()).collect();
-                let done: std::collections::HashMap<&str, f32> = shelf
-                    .iter()
-                    .map(|c| (c.item.id.as_str(), continue_fraction(c)))
-                    .collect();
-                let progress = |i: &ItemSummary| done.get(i.id.as_str()).copied();
-                if let Some(item) = crate::browse::book_grid(
-                    ui,
-                    &items,
-                    &mut self.covers,
-                    &source,
-                    Some(1),
-                    &progress,
-                ) {
-                    open_item = Some(item);
-                }
-                ui.add_space(8.0);
-            }
-        }
+        // Continue: one row of the shelf, drawn by the app (it merges this device's books).
+        continue_row(ui, &mut self.covers, &source);
 
         // Recently added, across libraries.
         if let Loadable::Ready(items) = &self.recent
@@ -904,7 +873,9 @@ impl Connected {
         {
             crate::shelf::shelf_heading(ui, "Recently added", false);
             if let Some(item) =
-                crate::browse::book_grid(ui, items, &mut self.covers, &source, Some(2), &|_| None)
+                crate::browse::book_grid(ui, items, &mut self.covers, &source, Some(2), &|_| {
+                    crate::shelf::Bars::NONE
+                })
             {
                 open_item = Some(item);
             }
@@ -960,25 +931,30 @@ impl Connected {
             self.open = Some(crate::browse::LibraryView::new(lib, self.source.clone()));
         }
         if let Some(item) = open_item {
-            let library = self
-                .libraries
-                .ready()
-                .and_then(|l| l.iter().find(|l| l.id == item.library_id).cloned())
-                .unwrap_or_else(|| Library {
-                    id: item.library_id.clone(),
-                    name: "Library".into(),
-                    description: String::new(),
-                    access: None,
-                    created: None,
-                });
-            self.open = Some(crate::browse::LibraryView::for_item(
-                ui.ctx(),
-                library,
-                self.source.clone(),
-                item,
-            ));
+            self.open_book(ui.ctx(), item);
         }
         None
+    }
+
+    /// Open a book's page, in its library.
+    pub fn open_book(&mut self, ctx: &Context, item: ItemSummary) {
+        let library = self
+            .libraries
+            .ready()
+            .and_then(|l| l.iter().find(|l| l.id == item.library_id).cloned())
+            .unwrap_or_else(|| Library {
+                id: item.library_id.clone(),
+                name: "Library".into(),
+                description: String::new(),
+                access: None,
+                created: None,
+            });
+        self.open = Some(crate::browse::LibraryView::for_item(
+            ctx,
+            library,
+            self.source.clone(),
+            item,
+        ));
     }
 
     /// The devices signed in to this account, each with a sign-out button.

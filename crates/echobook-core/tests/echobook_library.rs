@@ -607,3 +607,55 @@ fn changes_since_follow_the_cursor_page_by_page() {
     assert!(store.apply("acc", again).unwrap().is_empty());
     assert!(store.cursor("acc").unwrap().contains("p3"));
 }
+
+#[test]
+fn hiding_from_continue_and_hides_from_other_devices() {
+    let mut server = Server::new();
+    let source = signed_in(&mut server);
+    let hide = server
+        .mock("DELETE", format!("/api/v1/me/continue/{BOOK}").as_str())
+        .match_header("authorization", "Bearer a1")
+        .with_status(204)
+        .expect(1)
+        .create();
+    source.hide_from_continue(BOOK).unwrap();
+    hide.assert();
+
+    // Hidden on another device: the change feed carries `hidden_at`, and the fractions.
+    let mut p = progress_json("2027-01-01T10:00:05Z", json!(null));
+    p["hidden_at"] = json!("2027-01-01T10:00:05Z");
+    p["read_fraction"] = json!(0.17);
+    p["listen_fraction"] = json!(0.42);
+    server
+        .mock("GET", "/api/v1/me/progress")
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body(json!([p]).to_string())
+        .create();
+    server
+        .mock("GET", "/api/v1/me/bookmarks")
+        .match_query(Matcher::Any)
+        .with_header("content-type", "application/json")
+        .with_body("[]")
+        .create();
+    let changes = source.changes_since(None).unwrap();
+    assert_eq!(changes.hidden, vec![(BOOK.to_string(), 1_798_797_605_000)]);
+    assert_eq!(changes.progress[0].ebook_progress, Some(0.17));
+    assert_eq!(changes.progress[0].progress, 0.42);
+}
+
+#[test]
+fn servers_without_hiding_say_so() {
+    let mut server = Server::new();
+    let source = signed_in(&mut server);
+    server
+        .mock("DELETE", format!("/api/v1/me/continue/{BOOK}").as_str())
+        .with_status(404)
+        .with_header("content-type", "application/json")
+        .with_body(json!({"detail": "Not Found"}).to_string())
+        .create();
+    assert!(matches!(
+        source.hide_from_continue(BOOK),
+        Err(Error::Unsupported(_))
+    ));
+}

@@ -7,6 +7,7 @@
 pub mod account;
 mod browse;
 pub mod comic;
+mod continue_shelf;
 pub mod library;
 pub mod player;
 pub mod readalong;
@@ -160,6 +161,24 @@ pub struct EchoBookUi {
     storage_used: Option<(Instant, u64)>,
     /// The "Wi-Fi only" setting, shared with the downloaders.
     wifi_only: Arc<std::sync::atomic::AtomicBool>,
+    /// Covers of books on the device (an EPUB's cover, a comic's first page).
+    file_covers: shelf::CoverCache,
+    /// A book just taken off the Continue shelf, while it can still be undone.
+    removal: Option<Removal>,
+}
+
+/// How long "Undo" stays up after a book is taken off the Continue shelf. Its files are deleted,
+/// and the server told, once this has passed.
+const UNDO_FOR: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// A book taken off the Continue shelf, not yet final.
+struct Removal {
+    title: String,
+    /// The server book, if it is one: hidden from Continue there too.
+    link: Option<RemoteLink>,
+    /// Its recent items, as they were (to put back on undo; their files are deleted after).
+    items: Vec<RecentItem>,
+    until: Instant,
 }
 
 /// A whole book being downloaded to keep on the device.
@@ -208,6 +227,8 @@ impl EchoBookUi {
             last_evict: None,
             storage_used: None,
             wifi_only: Arc::new(std::sync::atomic::AtomicBool::new(prefs.wifi_only)),
+            file_covers: shelf::CoverCache::default(),
+            removal: None,
         }
     }
 
@@ -504,10 +525,16 @@ impl EchoBookUi {
                 ViewerEvent::Moved(Position::Audio(a))
                     if matches!(self.viewer, Some(Viewer::Epub(_))) =>
                 {
-                    let _ = self
-                        .services
-                        .recents
-                        .update(&path, |i| i.audio_position = Some(a));
+                    let listened = self.audio.as_ref().and_then(|s| {
+                        let total = s.book.duration_ms();
+                        (total > 0)
+                            .then(|| (s.book.track_start_ms(a.track) + a.ms) as f32 / total as f32)
+                    });
+                    let _ = self.services.recents.update(&path, |i| {
+                        i.audio_position = Some(a);
+                        i.listen_progress =
+                            listened.map(|f| f.clamp(0.0, 1.0)).or(i.listen_progress);
+                    });
                 }
                 ViewerEvent::Moved(position) => {
                     let _ = self
@@ -865,16 +892,7 @@ impl EchoBookUi {
                     ui.set_max_width(ui.available_width().min(cap));
                     match self.section {
                         Section::Library => self.library(ui),
-                        Section::Continue => {
-                            match library::show(ui, &self.services, self.picking.is_some()) {
-                                Some(library::LibraryAction::Open(paths)) => self.open_files(paths),
-                                Some(library::LibraryAction::Pick) => self.start_pick(ui.ctx()),
-                                Some(library::LibraryAction::Remove(path)) => {
-                                    let _ = self.services.recents.remove(&path);
-                                }
-                                None => {}
-                            }
-                        }
+                        Section::Continue => self.continue_section(ui),
                         Section::Downloads => self.downloads(ui),
                         Section::Settings => self.settings(ui),
                     }
@@ -886,6 +904,210 @@ impl EchoBookUi {
                     }
                 });
             });
+        let ctx = ui.ctx().clone();
+        self.removal_snackbar(&ctx);
+    }
+
+    /// The Continue section: open a file, then every book in progress as a grid of covers.
+    fn continue_section(&mut self, ui: &mut Ui) {
+        match library::show(ui, &self.services, self.picking.is_some()) {
+            Some(library::LibraryAction::Open(paths)) => self.open_files(paths),
+            Some(library::LibraryAction::Pick) => self.start_pick(ui.ctx()),
+            None => {}
+        }
+        let cards = self.continue_cards();
+        if cards.is_empty() {
+            empty_state(
+                ui,
+                "▶",
+                "Nothing in progress",
+                "Books you're reading or listening to will show up here.",
+            );
+            return;
+        }
+        ui.add_space(8.0);
+        let action = {
+            let server = self
+                .connected
+                .as_mut()
+                .map(|c| (c.saved.store_key.as_str(), &mut c.covers, &c.source));
+            let mut covers = continue_shelf::Covers {
+                files: &mut self.file_covers,
+                server,
+            };
+            continue_shelf::grid(ui, &cards, None, &mut covers)
+        };
+        if let Some(action) = action {
+            self.continue_action(action, ui.ctx());
+        }
+    }
+
+    /// The Continue shelf's books: this device's and the connected server's, less hidden ones.
+    fn continue_cards(&self) -> Vec<continue_shelf::Card> {
+        let server = self.connected.as_ref().and_then(|c| {
+            c.continuing
+                .ready()
+                .map(|list| (c.saved.store_key.as_str(), list.as_slice()))
+        });
+        continue_shelf::cards(&self.services.recents, server)
+    }
+
+    fn continue_action(&mut self, action: continue_shelf::Action, ctx: &egui::Context) {
+        match action {
+            continue_shelf::Action::Open(paths) => self.open_files(paths),
+            continue_shelf::Action::OpenServer(item) => {
+                if let Some(c) = &mut self.connected {
+                    c.open_book(ctx, item);
+                    self.section = Section::Library;
+                }
+            }
+            continue_shelf::Action::Remove(card) => self.hide_from_continue(*card),
+        }
+    }
+
+    /// The ✕ on a Continue card: the book leaves the shelf now (and its recent items with it);
+    /// its downloaded files go, and the server is told, once the undo time is up.
+    fn hide_from_continue(&mut self, card: continue_shelf::Card) {
+        self.finish_removal();
+        for item in &card.local {
+            let _ = self.services.recents.remove(&item.path);
+        }
+        if let Some(link) = &card.link {
+            let now = echobook_core::progress::now_ms();
+            let _ = self
+                .services
+                .recents
+                .hide(&link.account, &link.item_id, now);
+        }
+        self.removal = Some(Removal {
+            title: card.summary.title.clone(),
+            link: card.link,
+            items: card.local,
+            until: Instant::now() + UNDO_FOR,
+        });
+    }
+
+    /// Put the book just removed back on the shelf.
+    fn undo_removal(&mut self) {
+        let Some(r) = self.removal.take() else {
+            return;
+        };
+        let _ = self.services.recents.restore(r.items);
+        if let Some(link) = r.link {
+            let _ = self.services.recents.unhide(&link.account, &link.item_id);
+        }
+    }
+
+    /// Make the pending removal final: delete the book's files this app keeps (downloads and
+    /// copies of picked files, never files elsewhere on the device, nor the one open now), and
+    /// hide it from Continue on the server where the server can.
+    fn finish_removal(&mut self) {
+        let Some(r) = self.removal.take() else {
+            return;
+        };
+        let open = self.open_paths();
+        let (cache, imports) = (
+            self.services.cache_dir.clone(),
+            self.services.imports_dir.clone(),
+        );
+        let owned = |p: &std::path::Path| p.starts_with(&cache) || p.starts_with(&imports);
+        let now = echobook_core::progress::now_ms();
+        for item in &r.items {
+            for f in std::iter::once(&item.path).chain(item.audio.iter()) {
+                if owned(f) && !open.contains(f) {
+                    if f.starts_with(&cache) {
+                        self.cache_index().pin(f, false, now);
+                    }
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+        // A server book's folder in the cache: what was streamed of it, and any partial files.
+        if let Some(link) = &r.link {
+            let dir = echobook_core::download::cache_path(
+                &self.services.cache_dir,
+                &link.account,
+                &link.item_id,
+                "x",
+                "x",
+            );
+            if let Some(dir) = dir.parent()
+                && !open.iter().any(|p| p.starts_with(dir))
+                && !echobook_core::stream::in_use(dir)
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        self.storage_used = None;
+        if let (Some(link), Some(c)) = (&r.link, &self.connected)
+            && c.saved.store_key == link.account
+        {
+            // Unsupported (EchoBook until its server can) leaves the hide on this device only.
+            let (s, id) = (c.source.clone(), link.item_id.clone());
+            // A failure leaves the hide on this device; the server's shelf shows it elsewhere.
+            std::thread::spawn(move || {
+                let _ = s.hide_from_continue(&id);
+            });
+        }
+    }
+
+    /// Files open now (the book in the viewer, the audiobook in the player).
+    fn open_paths(&self) -> Vec<PathBuf> {
+        let mut open = Vec::new();
+        match &self.viewer {
+            Some(Viewer::Epub(v)) => open.push(v.path.clone()),
+            Some(Viewer::Comic(v)) => open.push(v.path.clone()),
+            _ => {}
+        }
+        if let Some(a) = &self.audio {
+            open.push(a.key.clone());
+            open.extend(a.book.tracks.iter().map(|t| t.path.clone()));
+        }
+        open
+    }
+
+    /// "Removed … · Undo" over the bottom of the screen while a removal can be undone.
+    fn removal_snackbar(&mut self, ctx: &egui::Context) {
+        let Some(r) = &self.removal else {
+            return;
+        };
+        let left = r.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.finish_removal();
+            return;
+        }
+        ctx.request_repaint_after(left);
+        let s = theme::scheme(ctx.global_style().visuals.dark_mode);
+        let title = r.title.clone();
+        let mut undo = false;
+        egui::Area::new(egui::Id::unique("continue_undo"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -96.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(s.on_surface)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Removed {title} from Continue"))
+                                    .color(s.surface),
+                            );
+                            let b = ui.add(
+                                Button::new(
+                                    RichText::new("Undo").strong().color(s.primary_container),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(48.0, 40.0)),
+                            );
+                            undo = b.clicked();
+                        });
+                    });
+            });
+        if undo {
+            self.undo_removal();
+        }
     }
 
     fn nav_item(&mut self, ui: &mut Ui, section: Section) {
@@ -940,10 +1162,39 @@ impl EchoBookUi {
         }
         let status = self.fetching.as_ref().map(|(_, _, f)| f.describe());
         let offline = self.offline_state();
+        let cards = self.continue_cards();
+        let mut shelf_action = None;
+        let mut see_all = false;
+        let account = self
+            .connected
+            .as_ref()
+            .map(|c| c.saved.store_key.clone())
+            .unwrap_or_default();
+        let files = &mut self.file_covers;
+        let mut continue_row =
+            |ui: &mut Ui, covers: &mut shelf::CoverCache, source: &Arc<dyn LibrarySource>| {
+                if cards.is_empty() {
+                    return;
+                }
+                let more = cards.len() > shelf::per_row(ui, shelf::MIN_CARD);
+                see_all = shelf::shelf_heading(ui, "Continue", more);
+                let mut covers = continue_shelf::Covers {
+                    files,
+                    server: Some((account.as_str(), covers, source)),
+                };
+                shelf_action = continue_shelf::grid(ui, &cards, Some(1), &mut covers);
+                ui.add_space(8.0);
+            };
         let action = match &mut self.connected {
-            Some(c) => c.home(ui, status.as_deref(), &offline),
+            Some(c) => c.home(ui, status.as_deref(), &offline, &mut continue_row),
             None => None,
         };
+        if see_all {
+            self.section = Section::Continue;
+        }
+        if let Some(a) = shelf_action {
+            self.continue_action(a, ui.ctx());
+        }
         if let Some(action) = action {
             let ctx = ui.ctx().clone();
             self.browse_action(action, &ctx);
@@ -1601,14 +1852,6 @@ impl EchoBookUi {
             self.save_streamed();
             return;
         }
-        let Some(link) = self
-            .services
-            .recents
-            .get(path)
-            .and_then(|i| i.remote.clone())
-        else {
-            return;
-        };
         let update = match (position, &mut self.viewer) {
             (Position::Text(loc), Some(Viewer::Epub(v))) => {
                 let chars = v.chapter().chars;
@@ -1627,11 +1870,26 @@ impl EchoBookUi {
             },
             _ => return,
         };
+        // How far through, for the Continue shelf's bars, whether or not a server keeps it.
         let changed = update.changed_ms;
-        let _ = self
+        let (listened, read) = (update.progress, update.ebook_progress);
+        let _ = self.services.recents.update(path, |i| {
+            i.changed_ms = Some(changed);
+            if let Some(f) = listened {
+                i.listen_progress = Some(f as f32);
+            }
+            if let Some(f) = read {
+                i.read_progress = Some(f as f32);
+            }
+        });
+        let Some(link) = self
             .services
             .recents
-            .update(path, |i| i.changed_ms = Some(changed));
+            .get(path)
+            .and_then(|i| i.remote.clone())
+        else {
+            return;
+        };
         self.queue_progress(&link.account, &link.item_id, update);
     }
 
@@ -1696,6 +1954,10 @@ impl EchoBookUi {
                     if let Ok(applied) = applied
                         && !applied.is_empty()
                     {
+                        // Taken off Continue on another device: off here too, until it moves on.
+                        for (id, at) in &applied.hidden {
+                            let _ = self.services.recents.hide(&c.saved.store_key, id, *at);
+                        }
                         c.changed_elsewhere(ctx, &applied);
                     }
                 }
@@ -3412,8 +3674,13 @@ mod tests {
             assert!(cards.iter().all(|(_, r)| (r.height() - h).abs() < 0.5));
             assert!(
                 all.iter()
-                    .any(|(l, _)| l.starts_with("Book 1") && l.contains("50% done")),
-                "the continue shelf shows progress"
+                    .any(|(l, _)| l.starts_with("Book 1") && l.ends_with("Read 50%")),
+                "the continue shelf shows progress: {all:?}"
+            );
+            assert!(
+                all.iter()
+                    .any(|(l, _)| l.starts_with("Remove Book 1 from Continue")),
+                "the continue card has its remove button"
             );
         }
 
@@ -3583,5 +3850,75 @@ mod tests {
             ctx.options(|o| o.theme_preference),
             egui::ThemePreference::Light
         );
+    }
+
+    /// The ✕ on a Continue card: the book leaves the shelf at once, comes back on undo, and
+    /// once the undo time is up its downloaded files are deleted (files elsewhere are not).
+    #[test]
+    fn removing_a_book_from_continue_clears_its_downloads() {
+        let mut app = quiet_app();
+        let cache = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        app.services.cache_dir = cache.path().to_path_buf();
+        let audio = cache.path().join("a.m4b");
+        let ebook = cache.path().join("b.epub");
+        let mine = elsewhere.path().join("mine.cbz");
+        // A track streamed into the cache but not saved as a recent item yet.
+        let streamed =
+            echobook_core::download::cache_path(cache.path(), "acc", "li_1", "002", "mp3");
+        std::fs::create_dir_all(streamed.parent().unwrap()).unwrap();
+        for f in [&audio, &ebook, &mine, &streamed] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let link = RemoteLink {
+            account: "acc".into(),
+            item_id: "li_1".into(),
+        };
+        for (kind, path) in [(ItemKind::Audio, &audio), (ItemKind::Epub, &ebook)] {
+            let mut item = RecentItem::new(kind, path.clone(), "Ancillary Justice".into());
+            item.remote = Some(link.clone());
+            app.services.recents.opened(item).unwrap();
+        }
+        app.services
+            .recents
+            .opened(RecentItem::new(
+                ItemKind::Comic,
+                mine.clone(),
+                "Mine".into(),
+            ))
+            .unwrap();
+        let cards = app.continue_cards();
+        assert_eq!(
+            cards.len(),
+            2,
+            "one card for the audiobook and ebook of one book"
+        );
+        let book = cards
+            .iter()
+            .find(|c| c.summary.title == "Ancillary Justice")
+            .unwrap()
+            .clone();
+        assert_eq!(book.summary.kind, echobook_core::source::ItemKind::Both);
+
+        // Gone at once; back on undo.
+        app.hide_from_continue(book.clone());
+        assert_eq!(app.continue_cards().len(), 1);
+        assert!(app.services.recents.is_hidden("acc", "li_1", 0));
+        app.undo_removal();
+        assert_eq!(app.continue_cards().len(), 2);
+        assert!(!app.services.recents.is_hidden("acc", "li_1", 0));
+        assert!(audio.exists());
+
+        // Final once the undo time is up: the downloads go, other files stay.
+        app.hide_from_continue(book);
+        app.removal.as_mut().unwrap().until = Instant::now();
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        app.section = Section::Continue;
+        frame(&mut app, &ctx, 360.0);
+        assert!(app.removal.is_none());
+        assert!(!audio.exists() && !ebook.exists() && !streamed.exists());
+        assert!(mine.exists());
+        assert_eq!(app.continue_cards().len(), 1);
     }
 }

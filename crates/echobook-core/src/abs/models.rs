@@ -205,6 +205,15 @@ pub struct Progress {
     pub ebook_location: Option<String>,
     pub ebook_progress: Option<f64>,
     pub last_update: i64,
+    /// Taken off "Continue listening" (the server clears this when the progress changes).
+    pub hide_from_continue_listening: bool,
+}
+
+/// `GET /api/me/items-in-progress`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ItemsInProgress {
+    pub library_items: Vec<LibraryItem>,
 }
 
 /// `PATCH /api/me/progress/:id`. Absent fields are left alone by the server.

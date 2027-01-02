@@ -28,6 +28,8 @@ struct Device {
     /// When the keyboard should be up, and what the shim was last told (None: hidden, else
     /// whether it's for a password).
     ime: ime::Keyboard,
+    /// The keyboard's height while it closes.
+    closing: ime::Closing,
     keyboard: Option<bool>,
     light_bars: Option<bool>,
     insets: [f32; 5],
@@ -85,10 +87,15 @@ impl App {
             self.device.keyboard = keyboard;
             android::show_keyboard(keyboard.is_some(), keyboard == Some(true));
         }
-        if keyboard.is_none() && self.device.insets[4] > 0.0 {
-            // The keyboard is going away. Android doesn't wake egui when it has, so look again
-            // soon, to give its space back to the app.
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        // The keyboard is going away. Android doesn't wake egui when it has, so look again soon
+        // to give its space back to the app, but only while its height is still changing.
+        let now = ctx.input(|i| i.time);
+        if let Some(after) =
+            self.device
+                .closing
+                .poll_after(keyboard.is_some(), self.device.insets[4], now)
+        {
+            ctx.request_repaint_after(after);
         }
         let light = ctx.theme() == egui::Theme::Light;
         if self.device.light_bars != Some(light) {
@@ -137,6 +144,7 @@ fn run(
                 device: Device {
                     media: android::MediaBridge::start(),
                     ime: ime::Keyboard::default(),
+                    closing: ime::Closing::default(),
                     keyboard: None,
                     light_bars: None,
                     insets: [0.0; 5],

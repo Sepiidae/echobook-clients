@@ -168,7 +168,7 @@ pub(crate) fn book_grid(
     covers: &mut CoverCache,
     source: &Arc<dyn LibrarySource>,
     rows: Option<usize>,
-    progress: &dyn Fn(&ItemSummary) -> Option<f32>,
+    progress: &dyn Fn(&ItemSummary) -> shelf::Bars,
 ) -> Option<ItemSummary> {
     let ctx = ui.ctx().clone();
     shelf::grid(
@@ -458,12 +458,16 @@ impl LibraryView {
                     for (series, books) in list.series_groups() {
                         let heading = series.as_deref().unwrap_or("Other books");
                         ui.label(RichText::new(heading).size(18.0).strong());
-                        if let Some(item) = book_grid(ui, books, covers, &source, None, &|_| None) {
+                        if let Some(item) =
+                            book_grid(ui, books, covers, &source, None, &|_| shelf::Bars::NONE)
+                        {
                             open = Some(item);
                         }
                     }
                 } else if let Some(item) =
-                    book_grid(ui, &list.items, covers, &source, None, &|_| None)
+                    book_grid(ui, &list.items, covers, &source, None, &|_| {
+                        shelf::Bars::NONE
+                    })
                 {
                     open = Some(item);
                 }
@@ -471,7 +475,9 @@ impl LibraryView {
             }
             Some(Screen::Items { title, items }) => {
                 ui.heading(title.as_str());
-                if let Some(item) = book_grid(ui, items, covers, &source, None, &|_| None) {
+                if let Some(item) =
+                    book_grid(ui, items, covers, &source, None, &|_| shelf::Bars::NONE)
+                {
                     open = Some(item);
                 }
             }
@@ -508,7 +514,9 @@ impl LibraryView {
                         if !found.items.is_empty() {
                             ui.label(RichText::new("Books").size(18.0).strong());
                             if let Some(item) =
-                                book_grid(ui, &found.items, covers, &source, None, &|_| None)
+                                book_grid(ui, &found.items, covers, &source, None, &|_| {
+                                    shelf::Bars::NONE
+                                })
                             {
                                 open = Some(item);
                             }
@@ -581,7 +589,9 @@ impl LibraryView {
                     items: items.clone(),
                 });
             }
-            open = open.or(book_grid(ui, items, covers, &source, Some(1), &|_| None));
+            open = open.or(book_grid(ui, items, covers, &source, Some(1), &|_| {
+                shelf::Bars::NONE
+            }));
         }
 
         // Authors, series and collections, a row of each.
@@ -629,7 +639,7 @@ impl LibraryView {
             covers,
             &source,
             None,
-            &|_| None,
+            &|_| shelf::Bars::NONE,
         ));
         let lib = self.library.id.clone();
         self.all.footer(ui, &source, &lib);

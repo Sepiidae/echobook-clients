@@ -119,6 +119,46 @@ impl Keyboard {
     }
 }
 
+/// Watches the keyboard's height while it goes away, so the app can give the space back.
+///
+/// Android doesn't wake egui when the keyboard has finished closing, so the app looks again
+/// every [`CLOSING_POLL`] while the height is still above zero. It stops once the height hasn't
+/// changed for [`CLOSING_SETTLE`]: some devices keep reporting a height with no keyboard up, and
+/// polling those forever kept the app redrawing 20 times a second while idle.
+#[derive(Debug, Default)]
+pub struct Closing {
+    /// The last height seen, and when it last changed (seconds, egui's clock).
+    last: Option<(f32, f64)>,
+}
+
+/// How often to look while the keyboard is closing.
+pub const CLOSING_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a height may stay the same before it counts as settled, in seconds. A keyboard's
+/// closing animation takes about a quarter of that.
+pub const CLOSING_SETTLE: f64 = 1.0;
+
+impl Closing {
+    /// When to look again (None: no need). `wanted`: the keyboard should be up; `inset`: its
+    /// height now; `now`: egui's clock in seconds.
+    pub fn poll_after(
+        &mut self,
+        wanted: bool,
+        inset: f32,
+        now: f64,
+    ) -> Option<std::time::Duration> {
+        if wanted || inset <= 0.0 {
+            self.last = None;
+            return None;
+        }
+        match self.last {
+            Some((h, _)) if h == inset => {}
+            _ => self.last = Some((inset, now)),
+        }
+        let (_, changed) = self.last?;
+        (now - changed < CLOSING_SETTLE).then_some(CLOSING_POLL)
+    }
+}
+
 fn press(key: Key) -> [Event; 2] {
     [true, false].map(|pressed| Event::Key {
         key,
@@ -132,6 +172,27 @@ fn press(key: Key) -> [Event; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closing_keyboard_is_watched_until_its_height_settles() {
+        let mut c = Closing::default();
+        // Up, or gone: nothing to watch.
+        assert_eq!(c.poll_after(true, 800.0, 0.0), None);
+        assert_eq!(c.poll_after(false, 0.0, 0.0), None);
+        // Closing: look again while the height moves, and for a while after.
+        assert_eq!(c.poll_after(false, 800.0, 1.0), Some(CLOSING_POLL));
+        assert_eq!(c.poll_after(false, 400.0, 1.1), Some(CLOSING_POLL));
+        assert_eq!(c.poll_after(false, 400.0, 1.5), Some(CLOSING_POLL));
+        // A height that never goes away (some devices): stop asking, so an idle app sleeps.
+        assert_eq!(c.poll_after(false, 400.0, 1.1 + CLOSING_SETTLE), None);
+        assert_eq!(c.poll_after(false, 400.0, 60.0), None);
+        // It moves again: watch again.
+        assert_eq!(c.poll_after(false, 100.0, 61.0), Some(CLOSING_POLL));
+        // Gone, then opened and closed again: a fresh watch.
+        assert_eq!(c.poll_after(false, 0.0, 61.2), None);
+        assert_eq!(c.poll_after(true, 800.0, 70.0), None);
+        assert_eq!(c.poll_after(false, 800.0, 71.0), Some(CLOSING_POLL));
+    }
 
     /// A phone screen: a scrolling column with an address field and a password field below
     /// the fold of a short screen, as on the Add-server screen. Frames are 1/30 s apart.
