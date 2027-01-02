@@ -1006,16 +1006,39 @@ impl EchoBookUi {
             return;
         };
         let open = self.open_paths();
-        let owned = |p: &std::path::Path| {
-            p.starts_with(&self.services.cache_dir) || p.starts_with(&self.services.imports_dir)
-        };
+        let (cache, imports) = (
+            self.services.cache_dir.clone(),
+            self.services.imports_dir.clone(),
+        );
+        let owned = |p: &std::path::Path| p.starts_with(&cache) || p.starts_with(&imports);
+        let now = echobook_core::progress::now_ms();
         for item in &r.items {
             for f in std::iter::once(&item.path).chain(item.audio.iter()) {
                 if owned(f) && !open.contains(f) {
+                    if f.starts_with(&cache) {
+                        self.cache_index().pin(f, false, now);
+                    }
                     let _ = std::fs::remove_file(f);
                 }
             }
         }
+        // A server book's folder in the cache: what was streamed of it, and any partial files.
+        if let Some(link) = &r.link {
+            let dir = echobook_core::download::cache_path(
+                &self.services.cache_dir,
+                &link.account,
+                &link.item_id,
+                "x",
+                "x",
+            );
+            if let Some(dir) = dir.parent()
+                && !open.iter().any(|p| p.starts_with(dir))
+                && !echobook_core::stream::in_use(dir)
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        self.storage_used = None;
         if let (Some(link), Some(c)) = (&r.link, &self.connected)
             && c.saved.store_key == link.account
         {
@@ -3840,7 +3863,11 @@ mod tests {
         let audio = cache.path().join("a.m4b");
         let ebook = cache.path().join("b.epub");
         let mine = elsewhere.path().join("mine.cbz");
-        for f in [&audio, &ebook, &mine] {
+        // A track streamed into the cache but not saved as a recent item yet.
+        let streamed =
+            echobook_core::download::cache_path(cache.path(), "acc", "li_1", "002", "mp3");
+        std::fs::create_dir_all(streamed.parent().unwrap()).unwrap();
+        for f in [&audio, &ebook, &mine, &streamed] {
             std::fs::write(f, b"x").unwrap();
         }
         let link = RemoteLink {
@@ -3890,7 +3917,7 @@ mod tests {
         app.section = Section::Continue;
         frame(&mut app, &ctx, 360.0);
         assert!(app.removal.is_none());
-        assert!(!audio.exists() && !ebook.exists());
+        assert!(!audio.exists() && !ebook.exists() && !streamed.exists());
         assert!(mine.exists());
         assert_eq!(app.continue_cards().len(), 1);
     }
