@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=EchoBook
+GenericName=Ebook and audiobook player
+Comment=Read and listen to your self-hosted library
+Exec=echobook
+Icon=echobook
+Terminal=false
+Categories=Office;Viewer;AudioVideo;Audio;Player;
+Keywords=ebook;audiobook;epub;reader;podcast;
+StartupWMClass=EchoBook

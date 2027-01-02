@@ -14,6 +14,14 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    // `echobook --version` prints and exits without opening a window (used to smoke-test packages).
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|a| a == "--version" || a == "-V")
+    {
+        println!("echobook {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // The licence key and account email still come from the environment. Later the server stores
     // the key on the account and every device fetches it.
     let key = std::env::var("ECHOBOOK_LICENSE_KEY").ok();

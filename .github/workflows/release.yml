@@ -2,7 +2,8 @@ name: Release
 
 # Runs when a person pushes a v<version> tag. Builds the desktop app for each platform and the
 # Android library, and attaches them to a GitHub release.
-# Installers (MSI, dmg, deb, rpm), the Velopack update feed and the signed APK/AAB and iOS builds
+# Linux also gets .deb, .rpm and AppImage packages (packaging/linux).
+# Installers (MSI, dmg), the Velopack update feed and the signed APK/AAB and iOS builds
 # come in milestones M5 to M7. Tag only after asking the maintainer.
 
 on:
@@ -47,10 +48,32 @@ jobs:
           mkdir -p out
           cp target/release/${{ matrix.exe }} LICENSE README.md out/
           (cd out && 7z a ../echobook-desktop-${GITHUB_REF_NAME}-${{ matrix.name }}.zip . >/dev/null)
+      - name: Linux packages (deb, rpm, AppImage)
+        if: runner.os == 'Linux'
+        run: |
+          # nfpm and appimagetool are separate programs, pinned by version.
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.0
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/bin/appimagetool"
+          export PATH="$RUNNER_TEMP/bin:$(go env GOPATH)/bin:$PATH"
+          packaging/linux/build.sh target/release/echobook "$GITHUB_REF_NAME" dist
+      - name: Smoke-test the deb
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          echobook --version | tee /dev/stderr | grep -q "^echobook ${GITHUB_REF_NAME#v}$"
+          test -f /usr/share/applications/echobook.desktop
+          chmod +x dist/*.AppImage
+          dist/*.AppImage --appimage-extract-and-run --version
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.name }}
-          path: echobook-desktop-*.zip
+          path: |
+            echobook-desktop-*.zip
+            dist/*
+          if-no-files-found: error
 
   android:
     runs-on: ubuntu-latest
