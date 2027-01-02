@@ -142,6 +142,23 @@ impl Http {
         Ok(self.client.request(method, self.url(path)?))
     }
 
+    /// Whether `url` (absolute, or relative to the base URL) is on this server, so sign-in
+    /// details may be sent with it.
+    pub fn is_same_origin(&self, url: &str) -> bool {
+        self.url(url).is_ok()
+    }
+
+    /// A request to an absolute URL on any web server (an OPDS catalog's cover or book on a
+    /// CDN, say), once any `429` wait is over. The caller must not add sign-in details to it.
+    pub fn request_foreign(&self, method: Method, url: &str) -> Result<RequestBuilder> {
+        self.check_rate_limit()?;
+        let url = Url::parse(url).map_err(|e| Error::InvalidUrl(e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(Error::InvalidUrl(format!("{url} isn't a web address")));
+        }
+        Ok(self.client.request(method, url))
+    }
+
     /// Send `req` and decode a JSON answer. An empty body decodes as `null`.
     pub fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let text = self.text(req)?;

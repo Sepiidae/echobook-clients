@@ -8,8 +8,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::abs::AudiobookshelfSource;
+use crate::calibre::CalibreSource;
 use crate::echobook::{ClientInfo, EchoBookSource};
 use crate::error::{Error, Result};
+use crate::jellyfin::JellyfinSource;
+use crate::kavita::KavitaSource;
+use crate::komga::KomgaSource;
+use crate::opds::OpdsSource;
 use crate::source::{LibrarySource, SourceKind};
 use crate::store::SecretStore;
 
@@ -54,8 +59,56 @@ impl SavedAccount {
                 store,
                 &self.store_key,
             )?)),
+            SourceKind::Opds => Ok(Arc::new(OpdsSource::restore(
+                &self.server,
+                client,
+                store,
+                &self.store_key,
+            )?)),
+            SourceKind::Kavita => Ok(Arc::new(KavitaSource::restore(
+                &self.server,
+                client,
+                store,
+                &self.store_key,
+            )?)),
+            SourceKind::Komga => Ok(Arc::new(KomgaSource::restore(
+                &self.server,
+                client,
+                store,
+                &self.store_key,
+            )?)),
+            SourceKind::Calibre => Ok(Arc::new(CalibreSource::restore(
+                &self.server,
+                client,
+                store,
+                &self.store_key,
+            )?)),
+            SourceKind::Jellyfin => Ok(Arc::new(JellyfinSource::restore(
+                &self.server,
+                client,
+                store,
+                &self.store_key,
+            )?)),
         }
     }
+}
+
+/// A new, signed-out source of `kind` for the server at `url`. Nothing is sent over the network.
+pub fn new_source(
+    kind: SourceKind,
+    url: &str,
+    client: ClientInfo,
+    store: Arc<dyn SecretStore>,
+) -> Result<Arc<dyn LibrarySource>> {
+    Ok(match kind {
+        SourceKind::EchoBook => Arc::new(EchoBookSource::new(url, client, store)?),
+        SourceKind::Audiobookshelf => Arc::new(AudiobookshelfSource::new(url, client, store)?),
+        SourceKind::Opds => Arc::new(OpdsSource::new(url, client, store)?),
+        SourceKind::Kavita => Arc::new(KavitaSource::new(url, client, store)?),
+        SourceKind::Komga => Arc::new(KomgaSource::new(url, client, store)?),
+        SourceKind::Calibre => Arc::new(CalibreSource::new(url, client, store)?),
+        SourceKind::Jellyfin => Arc::new(JellyfinSource::new(url, client, store)?),
+    })
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

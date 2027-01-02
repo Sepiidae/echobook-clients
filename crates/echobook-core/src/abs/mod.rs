@@ -26,17 +26,17 @@
 
 pub mod models;
 
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
-use reqwest::header::{CONTENT_RANGE, RANGE};
-use reqwest::{Method, StatusCode, Url};
+use reqwest::header::RANGE;
+use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 
 use crate::api::http::{Http, error_chain, normalize_with_suffixes};
+use crate::download::CHUNK_TIMEOUT;
 use crate::echobook::ClientInfo;
 use crate::error::{Error, Result};
 use crate::meta::{Compatibility, version_at_least};
@@ -56,10 +56,6 @@ pub const MIN_VERSION: &str = "2.26.0";
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 /// When an access token's expiry can't be read, assume ABS's default lifetime.
 const DEFAULT_ACCESS_LIFETIME: Duration = Duration::from_secs(55 * 60);
-/// Downloads go in pieces of this size, each its own Range request, so a stalled connection
-/// times out instead of hanging and a broken download resumes where it stopped.
-const DOWNLOAD_CHUNK: u64 = 8 * 1024 * 1024;
-const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What the player can decode; ABS plays these files directly instead of transcoding.
 pub const SUPPORTED_MIME_TYPES: &[&str] = &[
@@ -429,7 +425,7 @@ impl AudiobookshelfSource {
     }
 }
 
-fn client_user_agent(client: &ClientInfo) -> String {
+pub(crate) fn client_user_agent(client: &ClientInfo) -> String {
     let kind = match client.platform {
         crate::meta::Platform::Desktop => "desktop",
         crate::meta::Platform::Mobile => "mobile",
@@ -994,69 +990,18 @@ impl LibrarySource for AudiobookshelfSource {
         dest: &Path,
         progress: &dyn Fn(u64, Option<u64>),
     ) -> Result<()> {
-        let storage = |e: std::io::Error| Error::Storage(e.to_string());
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).map_err(storage)?;
-        }
-        let part = dest.with_file_name(format!(
-            "{}.part",
-            dest.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("download")
-        ));
         let path = self.content_path(&file.url);
-        let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let mut total = file.size;
-        loop {
-            if total.is_some_and(|t| have >= t) {
-                break;
-            }
-            let end = have + DOWNLOAD_CHUNK - 1;
-            let result = self.authed(|t| {
+        crate::download::ranged_download(dest, file.size, progress, &|from, to| {
+            self.authed(|t| {
                 let req = self
                     .http
                     .request(Method::GET, &path)?
-                    .header(RANGE, format!("bytes={have}-{end}"))
+                    .header(RANGE, format!("bytes={from}-{to}"))
                     .timeout(CHUNK_TIMEOUT)
                     .bearer_auth(t.expose());
                 self.http.send(req).map_err(not_found)
-            });
-            let resp = match result {
-                // Asked for bytes past the end: the file is complete.
-                Err(Error::Api { status: 416, .. }) if have > 0 => break,
-                other => other?,
-            };
-            let ranged = resp.status() == StatusCode::PARTIAL_CONTENT;
-            if ranged {
-                total = resp
-                    .headers()
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.rsplit('/').next())
-                    .and_then(|n| n.parse().ok())
-                    .or(total);
-            } else {
-                // The server ignored the Range: this is the whole file, from the start.
-                have = 0;
-                total = resp.content_length().or(total);
-            }
-            let mut out = std::fs::OpenOptions::new()
-                .create(true)
-                .append(ranged)
-                .write(true)
-                .truncate(!ranged)
-                .open(&part)
-                .map_err(storage)?;
-            let bytes = resp.bytes().map_err(|e| Error::Network(error_chain(&e)))?;
-            out.write_all(&bytes).map_err(storage)?;
-            out.flush().map_err(storage)?;
-            have += bytes.len() as u64;
-            progress(have, total);
-            if !ranged || bytes.is_empty() || total.is_none() {
-                break;
-            }
-        }
-        std::fs::rename(&part, dest).map_err(storage)
+            })
+        })
     }
 
     fn start_playback(&self, item_id: &str, device_name: &str) -> Result<PlaySession> {

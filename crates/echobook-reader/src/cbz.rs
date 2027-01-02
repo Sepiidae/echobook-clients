@@ -137,3 +137,22 @@ mod tests {
         assert!(!is_page("ComicInfo.xml"));
     }
 }
+
+#[cfg(test)]
+mod pse_tests {
+    use super::*;
+
+    /// The CBZ that OPDS page streaming writes (echobook-core's `opds::pse`) opens here.
+    #[test]
+    fn streamed_pages_open_as_a_comic() {
+        let files = vec![
+            ("0002.jpg".to_string(), vec![0xFF, 0xD8, 2]),
+            ("0001.png".to_string(), vec![0x89, b'P', b'N', b'G', 1]),
+        ];
+        let mut bytes = Vec::new();
+        echobook_core::opds::pse::write_stored_zip(&mut bytes, &files).unwrap();
+        let mut comic = Comic::from_reader(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(comic.page_count(), 2);
+        assert_eq!(comic.page(0).unwrap(), vec![0x89, b'P', b'N', b'G', 1]);
+    }
+}

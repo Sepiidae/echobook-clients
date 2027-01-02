@@ -53,6 +53,39 @@ pub fn format_ymd(days: u32) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Milliseconds since the epoch for an RFC 3339 / ISO 8601 time such as
+/// `2024-05-01T12:30:00Z`, `2024-05-01T12:30:00.123+02:00` or `2024-05-01T12:30:00` (taken as
+/// UTC, as Kavita writes them).
+pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let (date, time) = t.split_once(['T', 't', ' '])?;
+    let days = i64::from(parse_ymd(date)?);
+    let (clock, offset_secs) = match time.find(['Z', 'z', '+', '-']) {
+        Some(i) => {
+            let (clock, zone) = time.split_at(i);
+            let offset = match zone {
+                "Z" | "z" => 0,
+                _ => {
+                    let sign = if zone.starts_with('-') { -1 } else { 1 };
+                    let (h, m) = zone[1..].split_once(':').unwrap_or((&zone[1..], "0"));
+                    sign * (h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
+                }
+            };
+            (clock, offset)
+        }
+        None => (time, 0),
+    };
+    let mut parts = clock.splitn(3, ':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next().unwrap_or("0").parse().ok()?;
+    if h > 23 || m > 59 || !(0.0..61.0).contains(&sec) {
+        return None;
+    }
+    let secs = days * 86_400 + h * 3600 + m * 60 - offset_secs;
+    Some(secs * 1000 + (sec * 1000.0).round() as i64)
+}
+
 fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
@@ -88,5 +121,13 @@ mod tests {
         assert_eq!(parse_ymd("2027-13-01"), None);
         assert_eq!(parse_ymd("nope"), None);
         assert!(parse_ymd("2028-02-29").is_some());
+    }
+
+    #[test]
+    fn rfc3339_times() {
+        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:00Z"), Some(86_400_000));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T01:00:00.5+01:00"), Some(500));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01"), Some(1000));
+        assert_eq!(parse_rfc3339_ms("yesterday"), None);
     }
 }
