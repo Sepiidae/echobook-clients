@@ -1152,30 +1152,28 @@ impl LibrarySource for KavitaSource {
         Ok(bytes.to_vec())
     }
 
-    fn download(
+    fn fetch_range(
         &self,
         file: &MediaFile,
-        dest: &Path,
-        progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<()> {
+        from: u64,
+        to: u64,
+    ) -> Result<reqwest::blocking::Response> {
         let path = file.url.clone();
-        crate::download::ranged_download(dest, file.size, progress, &|from, to| {
-            self.authed(|t| {
-                let req = self
-                    .http
-                    .request(Method::GET, &path)?
-                    .header(RANGE, format!("bytes={from}-{to}"))
-                    .timeout(CHUNK_TIMEOUT)
-                    .bearer_auth(t.expose());
-                self.http.send(req).map_err(|e| match e {
-                    Error::Api { status: 403, .. } => Error::Api {
-                        status: 403,
-                        detail: "Your Kavita account isn't allowed to download. An admin can \
-                                 turn on the Download role for you in Kavita."
-                            .into(),
-                    },
-                    other => friendly(other),
-                })
+        self.authed(|t| {
+            let req = self
+                .http
+                .request(Method::GET, &path)?
+                .header(RANGE, format!("bytes={from}-{to}"))
+                .timeout(CHUNK_TIMEOUT)
+                .bearer_auth(t.expose());
+            self.http.send(req).map_err(|e| match e {
+                Error::Api { status: 403, .. } => Error::Api {
+                    status: 403,
+                    detail: "Your Kavita account isn't allowed to download. An admin can \
+                             turn on the Download role for you in Kavita."
+                        .into(),
+                },
+                other => friendly(other),
             })
         })
     }

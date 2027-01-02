@@ -141,6 +141,22 @@ pub struct ReaderPrefs {
     /// restart; files saved before it existed get the default (dark).
     #[serde(default)]
     pub app_theme: AppTheme,
+    /// How much room books streamed from a server may take in the cache, in MB (0: no limit).
+    /// Books downloaded on purpose don't count against it; see [`crate::storage`].
+    #[serde(default = "default_budget")]
+    pub cache_budget_mb: u64,
+    /// On a metered network (mobile data), only fetch what is being listened to; the rest of the
+    /// book waits for Wi-Fi.
+    #[serde(default = "yes")]
+    pub wifi_only: bool,
+}
+
+fn default_budget() -> u64 {
+    crate::storage::DEFAULT_BUDGET_MB
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The app's colour scheme, chosen in Settings.
@@ -163,6 +179,8 @@ impl Default for ReaderPrefs {
             comic_fit: ComicFit::Page,
             comic_spread: false,
             app_theme: AppTheme::Dark,
+            cache_budget_mb: default_budget(),
+            wifi_only: true,
         }
     }
 }

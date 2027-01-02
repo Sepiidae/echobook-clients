@@ -49,6 +49,11 @@ impl Resampler {
         self.from == self.to
     }
 
+    /// The input sample rate.
+    pub fn from_rate(&self) -> u32 {
+        self.from
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0.0;
         self.last.clear();

@@ -47,7 +47,6 @@
 mod digest;
 pub mod models;
 
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use data_encoding::HEXLOWER;
@@ -748,18 +747,16 @@ impl LibrarySource for CalibreSource {
         Ok(bytes.to_vec())
     }
 
-    fn download(
+    fn fetch_range(
         &self,
         file: &MediaFile,
-        dest: &Path,
-        progress: &dyn Fn(u64, Option<u64>),
-    ) -> Result<()> {
+        from: u64,
+        to: u64,
+    ) -> Result<reqwest::blocking::Response> {
         let url = self.target(&file.url, &[])?;
-        crate::download::ranged_download(dest, file.size, progress, &|from, to| {
-            self.send_authed(Method::GET, &url, &|r| {
-                r.header(RANGE, format!("bytes={from}-{to}"))
-                    .timeout(CHUNK_TIMEOUT)
-            })
+        self.send_authed(Method::GET, &url, &|r| {
+            r.header(RANGE, format!("bytes={from}-{to}"))
+                .timeout(CHUNK_TIMEOUT)
         })
     }
 }

@@ -3,7 +3,7 @@
 //! progress the server keeps.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use echobook_core::download::{TrackFetcher, cache_path};
@@ -17,16 +17,14 @@ use echobook_player::{AudioBook, Chapter, Opener, PcmSource, Track};
 
 /// How often a playing session reports its position to the server (ABS's own apps use 15 s).
 pub const SYNC_EVERY: Duration = Duration::from_secs(15);
-/// How long the player waits for a track that is still downloading before giving up on it.
-const TRACK_WAIT: Duration = Duration::from_secs(120);
 
 /// Something being prepared from a server before it opens.
 pub(crate) enum Fetching {
+    /// An ebook opens once all of it is here (they're small).
     Ebook {
         detail: Box<ItemDetail>,
         path: PathBuf,
-        task: Task<echobook_core::Result<()>>,
-        progress: Arc<Mutex<(u64, Option<u64>)>>,
+        fetcher: Arc<TrackFetcher>,
     },
     /// Starting a play session.
     Session {
@@ -35,7 +33,7 @@ pub(crate) enum Fetching {
         start: Option<f64>,
         task: Task<echobook_core::Result<PlaySession>>,
     },
-    /// Waiting for the first track needed.
+    /// Waiting for the first bytes of the track to start at.
     Tracks {
         session: PlaySession,
         start_secs: f64,
@@ -48,10 +46,13 @@ impl Fetching {
     /// A line for the book's page.
     pub fn describe(&self) -> String {
         match self {
-            Fetching::Ebook { progress, .. } => {
-                let (done, total) = *progress.lock().unwrap_or_else(|p| p.into_inner());
+            Fetching::Ebook { fetcher, .. } => {
+                if let Some(p) = fetcher.cache(0).and_then(|c| c.problem()) {
+                    return format!("Connection problem, retrying: {p}");
+                }
+                let (done, total) = fetcher.totals();
                 match total.filter(|t| *t > 0) {
-                    Some(t) => format!("Downloading the ebook ({}%)", done * 100 / t),
+                    Some(t) => format!("Downloading the ebook ({}%)", (done * 100 / t).min(100)),
                     None => "Downloading the ebook…".into(),
                 }
             }
@@ -126,16 +127,50 @@ pub(crate) fn audio_book(session: &PlaySession, paths: &[PathBuf]) -> AudioBook 
     book
 }
 
-/// Opens tracks once the fetcher has them on disk.
+/// Opens tracks from the streaming cache: a complete track as a local file, one still arriving
+/// decoded on its own thread as its bytes come in (so playback starts at once, and a slow
+/// network is a pause rather than a stuck player).
 pub(crate) struct CachedOpener(pub Arc<TrackFetcher>);
 
 impl Opener for CachedOpener {
     fn open(&self, track: usize) -> echobook_player::Result<Box<dyn PcmSource>> {
-        let path = self
-            .0
-            .wait(track, TRACK_WAIT)
-            .map_err(echobook_player::PlayerError::Io)?;
-        Ok(Box::new(echobook_player::source::FileSource::open(path)?))
+        let f = &self.0;
+        f.set_current(track);
+        if let Some(path) = f.complete_path(track) {
+            return Ok(Box::new(echobook_player::source::FileSource::open(path)?));
+        }
+        let Some(path) = f.paths().get(track).cloned() else {
+            return Err(echobook_player::PlayerError::Io(format!(
+                "there's no track {}",
+                track + 1
+            )));
+        };
+        let fetcher = f.clone();
+        let open = move |abort| -> echobook_player::Result<Box<dyn PcmSource>> {
+            let io = |e: std::io::Error| echobook_player::PlayerError::Io(e.to_string());
+            // Completed while we waited: read the local file.
+            if let Some(p) = fetcher.complete_path(track) {
+                return Ok(Box::new(echobook_player::source::FileSource::open(p)?));
+            }
+            let reader = fetcher
+                .reader(track, abort)
+                .ok_or_else(|| echobook_player::PlayerError::Io("no such track".into()))?;
+            let len = reader.wait_len().map_err(io)?;
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_string();
+            Ok(Box::new(echobook_player::source::FileSource::open_reader(
+                reader,
+                Some(len),
+                &ext,
+            )?))
+        };
+        Ok(Box::new(echobook_player::stream::Prefetch::spawn(
+            Box::new(open),
+            (44_100, 2),
+        )))
     }
 }
 

@@ -108,6 +108,9 @@ pub struct Services {
     pub progress: ProgressQueue,
     /// How far each account has synced the server's changes.
     pub sync: SyncStore,
+    /// Whether the network now is metered (mobile data). The Android app asks the system; the
+    /// desktop says no.
+    pub metered: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Services {
@@ -123,6 +126,7 @@ impl Services {
             cache_dir: data_dir.join("cache"),
             progress: ProgressQueue::load(data_dir),
             sync: SyncStore::load(data_dir),
+            metered: Arc::new(|| false),
         }
     }
 
@@ -138,6 +142,7 @@ impl Services {
             cache_dir: std::env::temp_dir().join(format!("echobook-cache-{}", std::process::id())),
             progress: ProgressQueue::in_memory(),
             sync: SyncStore::in_memory(),
+            metered: Arc::new(|| false),
         }
     }
 }

@@ -45,6 +45,8 @@ pub struct Status {
     pub sleep_left_ms: Option<u64>,
     /// The last error (a file that wouldn't decode), if any.
     pub error: Option<String>,
+    /// Waiting for audio still arriving from a server.
+    pub buffering: bool,
 }
 
 pub struct Engine {
@@ -317,6 +319,8 @@ impl Engine {
             speed: self.speed,
             sleep_left_ms: self.sleep_left_ms.map(|m| m as u64),
             error: self.error.clone(),
+            buffering: self.state == State::Playing
+                && self.source.as_ref().is_some_and(|s| s.buffering()),
         }
     }
 
@@ -377,6 +381,11 @@ impl Engine {
                 continue;
             };
             self.scratch.clear();
+            // A source that streams learns its real format once it's open.
+            let rate = src.sample_rate();
+            if rate != self.resampler.from_rate() {
+                self.resampler = Resampler::new(rate, self.out_rate, self.out_channels);
+            }
             let src_channels = src.channels();
             match src.read(&mut self.scratch) {
                 Ok(true) => {

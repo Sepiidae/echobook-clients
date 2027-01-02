@@ -169,6 +169,28 @@ pub fn set_light_bars(light: bool) {
     }
 }
 
+/// Whether the network is metered (mobile data). Asked at most every few seconds, from the
+/// download threads; an error counts as not metered.
+pub fn is_metered() -> bool {
+    static LAST: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, v)) = *last
+        && t.elapsed() < std::time::Duration::from_secs(5)
+    {
+        return v;
+    }
+    let v = with_activity(|env, act| {
+        let cls = app_class(env, act, ACTIVITY_CLASS)?;
+        env.call_static_method(&cls, "isMetered", "()Z", &[])?.z()
+    })
+    .unwrap_or_else(|e| {
+        log::warn!("metered network check: {e}");
+        false
+    });
+    *last = Some((std::time::Instant::now(), v));
+    v
+}
+
 /// Back on the top screen: go to the home screen, keeping the app running.
 pub fn move_to_back() {
     let r = with_activity(|env, act| {

@@ -14,7 +14,7 @@ use symphonia::core::codecs::{
 };
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::{FormatOptions, FormatReader, Packet, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::{MetadataOptions, StandardTagKey};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
@@ -31,6 +31,10 @@ pub trait PcmSource: Send {
     fn read(&mut self, out: &mut Vec<f32>) -> Result<bool>;
     /// Jump to `ms` from the start. Returns where it landed.
     fn seek(&mut self, ms: u64) -> Result<u64>;
+    /// Waiting for data (audio still arriving from a server): a read gives nothing for now.
+    fn buffering(&self) -> bool {
+        false
+    }
 }
 
 /// Tags read from a file.
@@ -51,6 +55,34 @@ fn registry() -> &'static CodecRegistry {
     })
 }
 
+/// A `Read + Seek` of known length, as symphonia wants it.
+struct ReadSeek<R> {
+    inner: R,
+    len: Option<u64>,
+}
+
+impl<R: std::io::Read> std::io::Read for ReadSeek<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for ReadSeek<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek + Send + Sync> MediaSource for ReadSeek<R> {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.len
+    }
+}
+
 /// A file decoded by symphonia.
 pub struct FileSource {
     format: Box<dyn FormatReader>,
@@ -68,9 +100,26 @@ pub struct FileSource {
 impl FileSource {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|e| PlayerError::Io(e.to_string()))?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        Self::open_stream(Box::new(file), ext)
+    }
+
+    /// Decode from any seekable byte source (a file still downloading, say). `len` is its
+    /// length; `ext` the file extension, as a hint to the format.
+    pub fn open_reader<R>(reader: R, len: Option<u64>, ext: &str) -> Result<Self>
+    where
+        R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+    {
+        Self::open_stream(Box::new(ReadSeek { inner: reader, len }), ext)
+    }
+
+    fn open_stream(source: Box<dyn MediaSource>, ext: &str) -> Result<Self> {
+        let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if !ext.is_empty() {
             let ext = ext.to_ascii_lowercase();
             // M4B is MP4 with another name.
             hint.with_extension(if ext == "m4b" { "m4a" } else { &ext });
