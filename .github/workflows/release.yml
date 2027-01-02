@@ -2,7 +2,8 @@ name: Release
 
 # Runs when a person pushes a v<version> tag. Builds the desktop app for each platform and the
 # Android library, and attaches them to a GitHub release.
-# Installers (MSI, dmg, deb, rpm), the Velopack update feed and the signed APK/AAB and iOS builds
+# macOS also gets EchoBook.app in a dmg (ad-hoc signed unless signing secrets are set).
+# Installers (MSI, deb, rpm), the Velopack update feed and the signed APK/AAB and iOS builds
 # come in milestones M5 to M7. Tag only after asking the maintainer.
 
 on:
@@ -41,6 +42,45 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libasound2-dev
       - run: cargo build --release --locked -p echobook-desktop
+      - name: macOS app bundle and dmg
+        if: runner.os == 'macOS'
+        # Ad-hoc signed by default. To switch on Developer ID signing and notarisation, add the
+        # secrets MACOS_CERT_P12 (base64 .p12), MACOS_CERT_PASSWORD, MACOS_SIGN_IDENTITY and, for
+        # notarisation, MACOS_NOTARY_APPLE_ID, MACOS_NOTARY_TEAM_ID, MACOS_NOTARY_PASSWORD.
+        # Without them this step signs ad-hoc only.
+        shell: bash
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ -n "$MACOS_CERT_P12" ] && [ -n "$MACOS_SIGN_IDENTITY" ]; then
+            kc="$RUNNER_TEMP/build.keychain-db"; kcpw=$(uuidgen)
+            security create-keychain -p "$kcpw" "$kc"
+            security set-keychain-settings -lut 3600 "$kc"
+            security unlock-keychain -p "$kcpw" "$kc"
+            printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
+            security list-keychains -d user -s "$kc" login.keychain
+            rm -f "$RUNNER_TEMP/cert.p12"
+            export MACOS_SIGN_IDENTITY
+          else
+            unset MACOS_SIGN_IDENTITY
+          fi
+          mkdir -p target/macos
+          packaging/macos/bundle.sh target/release/echobook "$version" target/macos
+          packaging/macos/dmg.sh target/macos/EchoBook.app "echobook-desktop-${GITHUB_REF_NAME}-macos-arm64.dmg"
+          if [ -n "${MACOS_SIGN_IDENTITY:-}" ] && [ -n "$MACOS_NOTARY_APPLE_ID" ]; then
+            dmg="echobook-desktop-${GITHUB_REF_NAME}-macos-arm64.dmg"
+            xcrun notarytool submit "$dmg" --wait \
+              --apple-id "$MACOS_NOTARY_APPLE_ID" --team-id "$MACOS_NOTARY_TEAM_ID" --password "$MACOS_NOTARY_PASSWORD"
+            xcrun stapler staple "$dmg"
+          fi
       - name: Archive
         shell: bash
         run: |
@@ -50,7 +90,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.name }}
-          path: echobook-desktop-*.zip
+          path: |
+            echobook-desktop-*.zip
+            echobook-desktop-*.dmg
 
   android:
     runs-on: ubuntu-latest

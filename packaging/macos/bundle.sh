@@ -21,6 +21,14 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/echobook"
 cp "$ICNS" "$APP/Contents/Resources/EchoBook.icns"
 sed "s/__VERSION__/$VERSION/g" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
-# Ad-hoc signature so macOS treats it as one unit (not notarised: that comes with M5).
-codesign --force --deep --sign - "$APP" >/dev/null
+# Signing: ad-hoc by default (MACOS_SIGN_IDENTITY unset or "-"), which is not notarised, so
+# users approve the first launch. Set MACOS_SIGN_IDENTITY to a Developer ID identity to sign with
+# the hardened runtime and a secure timestamp (needed for notarisation).
+IDENTITY="${MACOS_SIGN_IDENTITY:--}"
+if [ "$IDENTITY" = "-" ]; then
+  codesign --force --deep --sign - "$APP" >/dev/null
+else
+  codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP" >/dev/null
+fi
+codesign --verify --deep --strict "$APP"
 echo "$APP"
