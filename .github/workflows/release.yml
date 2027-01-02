@@ -2,7 +2,8 @@ name: Release
 
 # Runs when a person pushes a v<version> tag. Builds the desktop app for each platform and the
 # Android library, and attaches them to a GitHub release.
-# Installers (MSI, dmg, deb, rpm), the Velopack update feed and the signed APK/AAB and iOS builds
+# The Windows MSI (WiX 7, per-user, unsigned) is built next to the portable zip.
+# Installers (dmg, deb, rpm), the Velopack update feed and the signed APK/AAB and iOS builds
 # come in milestones M5 to M7. Tag only after asking the maintainer.
 
 on:
@@ -47,10 +48,22 @@ jobs:
           mkdir -p out
           cp target/release/${{ matrix.exe }} LICENSE README.md out/
           (cd out && 7z a ../echobook-desktop-${GITHUB_REF_NAME}-${{ matrix.name }}.zip . >/dev/null)
+      - name: Windows installer (MSI)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          dotnet tool install --global wix --version "7.*"
+          wix eula accept wix7
+          packaging/windows/build-msi.ps1 -Exe target/release/echobook.exe -OutDir . -Tag $env:RELEASE_TAG
+          packaging/windows/smoke-test-msi.ps1 -Msi (Get-ChildItem echobook-desktop-*.msi).FullName
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.name }}
-          path: echobook-desktop-*.zip
+          path: |
+            echobook-desktop-*.zip
+            echobook-desktop-*.msi
 
   android:
     runs-on: ubuntu-latest

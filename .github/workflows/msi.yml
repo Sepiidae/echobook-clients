@@ -1,0 +1,51 @@
+name: Windows installer
+
+# Builds the unsigned MSI on pull requests that touch the packaging, and installs and uninstalls
+# it on the runner. The release workflow builds the same MSI for tagged releases.
+
+on:
+  pull_request:
+    paths:
+      - "packaging/windows/**"
+      - "packaging/macos/make_icon.py"
+      - ".github/workflows/msi.yml"
+      - ".github/workflows/release.yml"
+      - "apps/desktop/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msi-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msi:
+    name: MSI build and install test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p echobook-desktop
+      - name: Install WiX Toolset 7 (OSMF EULA accepted by the maintainer)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version "7.*"
+          wix eula accept wix7
+      - name: Build the MSI
+        shell: pwsh
+        run: packaging/windows/build-msi.ps1 -Exe target/release/echobook.exe -OutDir dist
+      - name: Install and uninstall it
+        shell: pwsh
+        run: packaging/windows/smoke-test-msi.ps1 -Msi (Get-ChildItem dist/*.msi).FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echobook-windows-msi
+          path: dist/*.msi
+          retention-days: 14

@@ -42,13 +42,15 @@ metadata editing happen in [echobook-web](https://github.com/Sepiidae/echobook-w
   it under Downloads. Books opened from a server are cached too, and progress made offline is
   queued and sent later.
 - **Your own files:** open EPUB, CBZ and audio files from your device; they stay under Recent.
+- **Windows installer:** each release has an `.msi` (per-user, no administrator needed; see
+  [Install on Windows](#install-on-windows)) next to the portable `.zip`.
 - **Accessible by design:** readable contrast checked by tests (reader text meets WCAG AAA),
   dark (the default), light or system appearance, labels for screen readers through AccessKit on desktop, and
   keyboard control of the reader and player.
 
 **Planned** (see the [plan](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md))
 
-- PDF reading, installers (MSI, dmg, deb, rpm) with automatic updates, and iOS.
+- PDF reading, installers (dmg, deb, rpm) and automatic updates, and iOS.
 - Screen-reader support on Android, and reader typography (fonts, margins, spacing).
 
 ## Code layout
@@ -62,6 +64,44 @@ metadata editing happen in [echobook-web](https://github.com/Sepiidae/echobook-w
 | `apps/desktop` | Windows, macOS and Linux app |
 | `apps/mobile` | Android and iOS app |
 | `tools/echobook-license` | Maintainer tool that issues supporter licence keys |
+
+## Install on Windows
+
+Download `echobook-desktop-<version>-windows-x86_64.msi` from the
+[latest release](https://github.com/Sepiidae/echobook-clients/releases/latest) and open it.
+
+1. Windows may show a blue **"Windows protected your PC"** (SmartScreen) box, because the installer
+   isn't code-signed yet. Choose **More info**, then **Run anyway**. You can compare the file's
+   SHA-256 with `SHA256SUMS` on the release page first.
+2. The installer has no questions. It installs for your user only (no administrator password) into
+   `%LOCALAPPDATA%\Programs\EchoBook` and adds **EchoBook** to the Start menu.
+3. To update, run the newer `.msi`: it replaces the old version and keeps your accounts and
+   downloads. To remove EchoBook, use **Settings → Apps → Installed apps → EchoBook → Uninstall**.
+   Your data in `%APPDATA%\EchoBook` is kept.
+
+Prefer no installer? The `.zip` is portable: unpack it anywhere and run `echobook.exe`.
+
+Admins: the MSI is per-user (`Scope="perUser"`), so it can be deployed silently in the user's
+context with `msiexec /i echobook-desktop-<version>-windows-x86_64.msi /qn`, and removed with
+`msiexec /x <same file> /qn`. Add `/l*v install.log` for a log. Machine-wide installs aren't
+offered yet. The upgrade code is fixed in `packaging/windows/EchoBook.wxs`; don't change it.
+
+### Building the MSI
+
+Needs [WiX Toolset 7](https://wixtoolset.org) (`dotnet tool install --global wix --version "7.*"`,
+then `wix eula accept wix7`; WiX 7 is under the OSMF EULA, accepted by the maintainer), PowerShell
+and Python 3:
+
+```powershell
+cargo build --release -p echobook-desktop
+packaging/windows/build-msi.ps1 -Exe target/release/echobook.exe -OutDir dist
+packaging/windows/smoke-test-msi.ps1 -Msi dist/echobook-desktop-v0.1.0-windows-x86_64.msi   # installs for you!
+```
+
+The version comes from `Cargo.toml`, the icon is drawn by `packaging/windows/make_ico.py`. CI
+builds and tests the MSI on pull requests that touch packaging (`.github/workflows/msi.yml`) and
+the release workflow attaches it. WiX runs as a separate tool and nothing from it is linked into
+the app.
 
 ## Sign-in and tokens
 
