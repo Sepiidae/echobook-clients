@@ -147,12 +147,14 @@ pub(crate) fn media_progress(p: &ProgressOut) -> MediaProgress {
         Some("epub" | "comic" | "pdf") => Some(num("total_progression").unwrap_or(p.percent)),
         _ => None,
     };
+    // The server's own fractions, where it sends them, over what the locator suggests.
+    let ebook_progress = p.read_fraction.or(ebook_progress);
     let duration = p.audio_total_seconds.unwrap_or(0.0);
     MediaProgress {
         item_id: p.book_id.clone(),
         current_secs: p.audio_seconds.unwrap_or(0.0),
         duration_secs: duration,
-        progress: p.percent.clamp(0.0, 1.0),
+        progress: p.listen_fraction.unwrap_or(p.percent).clamp(0.0, 1.0),
         finished: p.finished,
         ebook_location,
         ebook_progress,
@@ -732,6 +734,14 @@ impl EchoBookSource {
         let (progress, p) = self.since::<ProgressOut>("api/v1/me/progress", cur.p)?;
         let (bookmarks, b) = self.since::<BookmarkOut>("api/v1/me/bookmarks", cur.b)?;
         let mut seen = self.seen();
+        // A progress row with `hidden_at` is a book taken off Continue on another device.
+        let hidden = progress
+            .iter()
+            .filter_map(|p| {
+                let at = parse_rfc3339_ms(p.hidden_at.as_deref()?)?;
+                Some((p.book_id.clone(), at))
+            })
+            .collect();
         let progress = progress
             .into_iter()
             .map(|p| {
@@ -757,6 +767,7 @@ impl EchoBookSource {
         Ok(Changes {
             progress,
             annotations,
+            hidden,
             cursor,
         })
     }
@@ -803,6 +814,16 @@ impl EchoBookSource {
             title: title.to_string(),
             created_ms: parse_rfc3339_ms(&b.created_at).unwrap_or(0),
         })
+    }
+
+    /// `DELETE /api/v1/me/continue/{id}`. A server without the route can't hide books.
+    pub(super) fn hide_continue(&self, id: &str) -> Result<()> {
+        let id = path_id(id)?;
+        self.authed(|t| {
+            self.http
+                .delete(&format!("api/v1/me/continue/{id}"), Some(t))
+        })
+        .map_err(|e| missing_route(e, "hiding books from Continue"))
     }
 
     pub(super) fn unbookmark(&self, id: &str, secs: f64) -> Result<()> {
@@ -866,9 +887,22 @@ mod tests {
             audio_file_id: None,
             audio_seconds: Some(5.0),
             audio_total_seconds: Some(100.0),
+            read_fraction: None,
+            listen_fraction: None,
+            hidden_at: None,
             device_name: String::new(),
             updated_at: "2027-01-01T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn the_servers_fractions_win() {
+        let mut p = prev(json!({"type": "epub", "spine": 3, "total_progression": 0.4}));
+        p.read_fraction = Some(0.17);
+        p.listen_fraction = Some(0.42);
+        let m = media_progress(&p);
+        assert_eq!(m.ebook_progress, Some(0.17));
+        assert_eq!(m.progress, 0.42);
     }
 
     #[test]

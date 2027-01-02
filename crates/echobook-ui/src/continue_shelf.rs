@@ -164,6 +164,12 @@ pub(crate) fn cards(recents: &Recents, server: Option<(&str, &[ContinueItem])>) 
             }
         }
     }
+    // Hidden (here or, through the server's change feed, on another device) and not moved on.
+    cards.retain(|c| {
+        c.link
+            .as_ref()
+            .is_none_or(|l| !recents.is_hidden(&l.account, &l.item_id, c.recency_ms))
+    });
     cards.sort_by_key(|c| std::cmp::Reverse(c.recency_ms));
     cards
 }

@@ -318,6 +318,8 @@ pub struct Annotation {
 pub struct Changes {
     pub progress: Vec<MediaProgress>,
     pub annotations: Vec<Annotation>,
+    /// Books taken off the Continue shelf elsewhere: item id, and when (ms since the epoch).
+    pub hidden: Vec<(String, i64)>,
     /// Pass back next time. Opaque; the server's cursor may lag, so some changes come twice.
     pub cursor: Option<String>,
 }

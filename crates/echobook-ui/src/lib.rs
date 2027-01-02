@@ -1931,6 +1931,10 @@ impl EchoBookUi {
                     if let Ok(applied) = applied
                         && !applied.is_empty()
                     {
+                        // Taken off Continue on another device: off here too, until it moves on.
+                        for (id, at) in &applied.hidden {
+                            let _ = self.services.recents.hide(&c.saved.store_key, id, *at);
+                        }
                         c.changed_elsewhere(ctx, &applied);
                     }
                 }

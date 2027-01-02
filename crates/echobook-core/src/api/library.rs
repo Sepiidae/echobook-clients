@@ -137,6 +137,14 @@ pub struct ProgressOut {
     pub audio_seconds: Option<f64>,
     #[serde(default)]
     pub audio_total_seconds: Option<f64>,
+    /// How far through the text and the audio, each 0–1 (servers from #88 on).
+    #[serde(default)]
+    pub read_fraction: Option<f64>,
+    #[serde(default)]
+    pub listen_fraction: Option<f64>,
+    /// When the book was taken off Continue (RFC 3339); any later progress clears it.
+    #[serde(default)]
+    pub hidden_at: Option<String>,
     #[serde(default)]
     pub device_name: String,
     /// Set by the server; sent back as `base_updated_at`.
