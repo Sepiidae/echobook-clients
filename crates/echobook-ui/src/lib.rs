@@ -612,6 +612,7 @@ impl EchoBookUi {
         match saved.open(self.services.client.clone(), self.services.store.clone()) {
             Ok(source) => {
                 let mut c = Connected::new(source, saved, None);
+                c.keep_covers_in(&self.services.covers_dir);
                 c.load(ctx);
                 self.connected = Some(c);
                 self.flow = None;
@@ -725,6 +726,7 @@ impl EchoBookUi {
                     self.notice = Some(format!("Couldn't save the list of accounts: {e}"));
                 }
                 let mut c = Connected::new(source, saved, status);
+                c.keep_covers_in(&self.services.covers_dir);
                 c.load(ctx);
                 self.connected = Some(c);
                 self.flow = None;
@@ -3442,9 +3444,11 @@ mod tests {
         let view = c.open.as_mut().unwrap();
         let summary = view.items().iter().find(|i| i.id == first).unwrap().clone();
         view.open_item(&ctx, summary);
+        // The details, and the highlights and bookmarks, arrive separately.
         frames_until(&mut app, &ctx, |a| {
             let view = a.connected.as_ref().unwrap().open.as_ref().unwrap();
-            view.item().unwrap().detail.ready().is_some()
+            let item = view.item().unwrap();
+            item.detail.ready().is_some() && item.annotations_loaded()
         });
         let all = widgets(&mut app, &ctx, egui::vec2(360.0, 800.0));
         assert!(all.iter().all(|(_, r)| r.max.x <= 360.5));

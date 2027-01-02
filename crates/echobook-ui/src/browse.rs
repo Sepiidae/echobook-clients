@@ -67,7 +67,12 @@ struct BookList {
     next_page: usize,
     loading: Option<Task<Result<Page<ItemSummary>>>>,
     error: Option<Error>,
+    /// The books grouped by series (for an author's page), and how many books that was for,
+    /// so the grouping isn't redone every frame.
+    by_series: Option<(usize, SeriesGroups)>,
 }
+
+type SeriesGroups = Vec<(Option<String>, Vec<ItemSummary>)>;
 
 impl BookList {
     fn new(browse: Browse) -> Self {
@@ -78,7 +83,16 @@ impl BookList {
             next_page: 0,
             loading: None,
             error: None,
+            by_series: None,
         }
+    }
+
+    /// [`by_series`] of the books loaded so far, worked out again only when more arrive.
+    fn series_groups(&mut self) -> &SeriesGroups {
+        if self.by_series.as_ref().map(|(n, _)| *n) != Some(self.items.len()) {
+            self.by_series = Some((self.items.len(), by_series(&self.items)));
+        }
+        &self.by_series.as_ref().expect("just set").1
     }
 
     fn more(&self) -> bool {
@@ -157,20 +171,34 @@ pub(crate) fn book_grid(
     progress: &dyn Fn(&ItemSummary) -> Option<f32>,
 ) -> Option<ItemSummary> {
     let ctx = ui.ctx().clone();
-    shelf::grid(ui, items.len(), shelf::MIN_CARD, rows, |ui, i, w| {
-        let item = &items[i];
-        let tex = covers.get(&ctx, source, item);
-        shelf::book_card(ui, w, item, tex.as_ref(), progress(item))
-    })
+    shelf::grid(
+        ui,
+        items.len(),
+        shelf::MIN_CARD,
+        rows,
+        shelf::book_card_height,
+        |ui, i, w| {
+            let item = &items[i];
+            let tex = covers.get(&ctx, source, item);
+            shelf::book_card(ui, w, item, tex.as_ref(), progress(item))
+        },
+    )
     .map(|i| items[i].clone())
 }
 
 /// A grid of author, series or collection cards; returns the one that was clicked.
 fn group_grid(ui: &mut Ui, icon: &str, groups: &[Group], rows: Option<usize>) -> Option<Group> {
-    shelf::grid(ui, groups.len(), MIN_NAME_CARD, rows, |ui, i, w| {
-        let g = &groups[i];
-        shelf::name_card(ui, w, icon, &g.name, &book_count(g.book_count))
-    })
+    shelf::grid(
+        ui,
+        groups.len(),
+        MIN_NAME_CARD,
+        rows,
+        |_| shelf::NAME_CARD_HEIGHT,
+        |ui, i, w| {
+            let g = &groups[i];
+            shelf::name_card(ui, w, icon, &g.name, &book_count(g.book_count))
+        },
+    )
     .map(|i| groups[i].clone())
 }
 
@@ -427,11 +455,10 @@ impl LibraryView {
                 // An author or series has few enough books to load them all.
                 list.load_more(ui, &source, &lib);
                 if matches!(list.browse, Browse::Author(_)) {
-                    for (series, books) in by_series(&list.items) {
-                        let heading = series.unwrap_or_else(|| "Other books".into());
+                    for (series, books) in list.series_groups() {
+                        let heading = series.as_deref().unwrap_or("Other books");
                         ui.label(RichText::new(heading).size(18.0).strong());
-                        if let Some(item) = book_grid(ui, &books, covers, &source, None, &|_| None)
-                        {
+                        if let Some(item) = book_grid(ui, books, covers, &source, None, &|_| None) {
                             open = Some(item);
                         }
                     }
@@ -633,8 +660,8 @@ fn series_name(line: &str) -> String {
 
 /// An author's books grouped by series, series in the order the books came, books without a
 /// series last.
-fn by_series(items: &[ItemSummary]) -> Vec<(Option<String>, Vec<ItemSummary>)> {
-    let mut groups: Vec<(Option<String>, Vec<ItemSummary>)> = Vec::new();
+fn by_series(items: &[ItemSummary]) -> SeriesGroups {
+    let mut groups: SeriesGroups = Vec::new();
     for item in items {
         let key = item.series.as_deref().map(series_name);
         match groups.iter_mut().find(|(k, _)| *k == key) {
@@ -909,6 +936,12 @@ impl ItemView {
         action
     }
 
+    /// Whether the highlights and bookmarks have been asked for and answered (for tests).
+    #[cfg(test)]
+    pub fn annotations_loaded(&self) -> bool {
+        matches!(self.annotations, Loadable::Ready(_) | Loadable::Failed(_))
+    }
+
     /// Highlights and ebook bookmarks, from any device, each with a button that opens the
     /// reader there. Hidden when the server doesn't keep them.
     fn annotations_list(&self, ui: &mut Ui) -> Option<BrowseAction> {
@@ -1112,6 +1145,10 @@ fn strip_tags(html: &str) -> String {
         .replace("&nbsp;", " ");
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+#[cfg(test)]
+#[path = "perf_tests.rs"]
+mod perf_tests;
 
 #[cfg(test)]
 mod tests {
