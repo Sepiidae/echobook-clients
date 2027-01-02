@@ -125,14 +125,31 @@ cargo test --workspace
 # Real audio files (needs ffmpeg) and the sound card:
 cargo test -p echobook-player --test formats --test device -- --ignored
 
-# macOS app: builds target/macos/EchoBook.app (then drag it to /Applications)
+# macOS app: builds target/macos/EchoBook.app (then drag it to /Applications) and a dmg
 cargo build --release -p echobook-desktop
 packaging/macos/bundle.sh target/release/echobook 0.1.0 target/macos
+packaging/macos/dmg.sh target/macos/EchoBook.app target/macos/EchoBook.dmg
 
 # Android library only (needs the Android NDK)
 cargo install cargo-ndk
 cargo ndk -t arm64-v8a -P 26 rustc -p echobook-mobile --lib --crate-type cdylib
 ```
+
+### Installing on macOS
+
+Release downloads include `echobook-desktop-<version>-macos-arm64.dmg` (Apple silicon) and the
+zip. Open the dmg and drag **EchoBook** onto **Applications**.
+
+The app is signed ad hoc, not with an Apple Developer ID, and is not notarised, so macOS blocks
+the first launch ("EchoBook can't be opened because Apple cannot check it…"). Approve it once:
+
+1. Right-click (or Control-click) EchoBook in Applications and choose **Open**, then **Open** again.
+2. If there is no Open button, try to open it once, then go to **System Settings → Privacy &
+   Security**, scroll to Security and click **Open Anyway** next to EchoBook.
+
+It opens normally afterwards. Maintainers: Developer ID signing and notarisation turn on when the
+`MACOS_*` secrets listed in `.github/workflows/release.yml` are set; without them the build stays
+ad hoc. The same steps belong in the install section of `docs/guide/apps.md` in Sepiidae/echobook.
 
 ### Android app
 
