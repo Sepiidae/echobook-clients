@@ -1,7 +1,57 @@
 # EchoBook clients
 
-The native [EchoBook](https://github.com/Sepiidae/echobook) apps, written in Rust with a
-Material Design 3 UI drawn with [egui](https://github.com/emilk/egui) (MIT/Apache-2.0).
+EchoBook exists to give people a great reading experience, a great listening experience, and the
+two together, whatever their eyes, ears or devices. These are the native apps for that: a reader,
+an audiobook player and read-along, for Windows, macOS, Linux and Android, that keep working
+offline. You don't need the EchoBook server to use them: they also connect to Audiobookshelf,
+Kavita, Komga, Calibre, Jellyfin and any OPDS catalog, and they open EPUB, comic and audiobook
+files from your device. Why we build them: [the EchoBook
+Manifesto](https://github.com/Sepiidae/echobook/blob/main/MANIFESTO.md). User guides are in
+[echobook/docs/guide](https://github.com/Sepiidae/echobook/tree/main/docs/guide).
+
+The apps are written in Rust with a Material Design 3 UI drawn with
+[egui](https://github.com/emilk/egui) (MIT/Apache-2.0). They are **read-only**: uploads and
+metadata editing happen in [echobook-web](https://github.com/Sepiidae/echobook-web).
+
+## Features
+
+**Available now**
+
+- **Reader** for EPUB books and CBZ comics: light, dark and sepia pages, text size from 0.6x to
+  3x, a table of contents, and keyboard shortcuts. Comics fit the page or the width, show two
+  pages side by side, and read right to left for manga.
+- **Audiobook player** for MP3, M4B/M4A, FLAC, Ogg Vorbis and Opus: chapters, 30-second skips,
+  speed from 0.5x to 3x with the pitch kept, a sleep timer, and keyboard shortcuts. On Android it
+  keeps playing in the background, with lock-screen controls, and pauses for calls and unplugged
+  headphones.
+- **Read-along:** the sentence being spoken is highlighted and the pages follow the narration,
+  from a book's own EPUB 3 Media Overlays or an EchoBook `alignment.json`. Tap a sentence to jump
+  the audio there.
+- **Library servers:** Audiobookshelf (browse, search, read, listen, progress both ways,
+  bookmarks), Kavita and Komga (browse, search, read, reading progress), Jellyfin (books and
+  audiobooks, listening progress), the Calibre content server (browse, search, read), and any
+  OPDS 1.2 or 2.0 catalog, which also covers calibre-web. "Detect automatically" works out the
+  server type from its address.
+- **EchoBook server:** sign in (with two-factor codes), see your libraries, and see and sign out
+  your devices.
+- **Offline first:** books and audiobooks from a server are cached as you open them, and progress
+  made offline is queued and sent later.
+- **Your own files:** open EPUB, CBZ and audio files from your device; they stay under Recent.
+- **Accessible by design:** readable contrast checked by tests (reader text meets WCAG AAA),
+  system, light or dark appearance, labels for screen readers through AccessKit on desktop, and
+  keyboard control of the reader and player.
+
+**Coming soon**
+
+- Browsing, reading and listening from an EchoBook library, with cover shelves, downloads,
+  progress sync and bookmarks ([#37](https://github.com/Sepiidae/echobook-clients/pull/37)).
+
+**Planned** (see the [plan](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md))
+
+- PDF reading, installers (MSI, dmg, deb, rpm) with automatic updates, and iOS.
+- Screen-reader support on Android, and reader typography (fonts, margins, spacing).
+
+## Code layout
 
 | Path | What |
 |---|---|
@@ -12,15 +62,6 @@ Material Design 3 UI drawn with [egui](https://github.com/emilk/egui) (MIT/Apach
 | `apps/desktop` | Windows, macOS and Linux app |
 | `apps/mobile` | Android and iOS app |
 | `tools/echobook-license` | Maintainer tool that issues supporter licence keys |
-
-The apps are **read-only**: browse, read, listen, and download books or whole series for offline
-use. They sync reading and listening progress to the server. Uploads and metadata editing happen in
-[echobook-web](https://github.com/Sepiidae/echobook-web).
-
-> **Status:** milestone M1: connect to an EchoBook server, sign in (with two-factor codes), list
-> your libraries, see and sign out your devices. Audiobookshelf servers can be browsed, read and
-> listened to (see below). The plan is in
-> [echobook/docs/ARCHITECTURE.md](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md).
 
 ## Sign-in and tokens
 
