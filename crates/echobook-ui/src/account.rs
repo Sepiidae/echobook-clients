@@ -104,6 +104,9 @@ pub struct Services {
     pub audio_output: OutputFactory,
     /// Where books downloaded from a server are kept (the offline cache).
     pub cache_dir: std::path::PathBuf,
+    /// Cover thumbnails, kept apart from the books so the offline cache's size and eviction
+    /// count only books.
+    pub covers_dir: std::path::PathBuf,
     /// Progress not yet sent to a server.
     pub progress: ProgressQueue,
     /// How far each account has synced the server's changes.
@@ -124,6 +127,7 @@ impl Services {
             pick_files: None,
             audio_output: Arc::new(default_output),
             cache_dir: data_dir.join("cache"),
+            covers_dir: data_dir.join("covers"),
             progress: ProgressQueue::load(data_dir),
             sync: SyncStore::load(data_dir),
             metered: Arc::new(|| false),
@@ -140,6 +144,8 @@ impl Services {
             pick_files: None,
             audio_output: Arc::new(default_output),
             cache_dir: std::env::temp_dir().join(format!("echobook-cache-{}", std::process::id())),
+            covers_dir: std::env::temp_dir()
+                .join(format!("echobook-covers-{}", std::process::id())),
             progress: ProgressQueue::in_memory(),
             sync: SyncStore::in_memory(),
             metered: Arc::new(|| false),
@@ -737,11 +743,11 @@ impl Connected {
         }
     }
 
-    /// Keep cover thumbnails under the app's cache folder, so they load quickly next time and
+    /// Keep cover thumbnails in `covers_dir`, so they load quickly next time and
     /// show offline.
-    pub fn keep_covers_in(&mut self, cache_dir: &std::path::Path) {
+    pub fn keep_covers_in(&mut self, covers_dir: &std::path::Path) {
         let account = format!("{}|{}", self.saved.server, self.saved.store_key);
-        self.covers.keep_on_disk(cache_dir.join("covers"), &account);
+        self.covers.keep_on_disk(covers_dir.to_path_buf(), &account);
     }
 
     /// Start loading whatever hasn't been loaded. The compatibility check runs first on every
