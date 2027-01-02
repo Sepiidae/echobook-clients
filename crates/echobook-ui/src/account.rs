@@ -7,9 +7,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use echobook_core::abs::{self, AudiobookshelfSource};
+use echobook_core::abs;
 use echobook_core::accounts::{Accounts, SavedAccount};
-use echobook_core::echobook::{ClientInfo, EchoBookSource, default_device_name};
+use echobook_core::echobook::{ClientInfo, default_device_name};
 use echobook_core::meta::{Compatibility, Platform as CorePlatform};
 use echobook_core::progress::ProgressQueue;
 use echobook_core::recents::Recents;
@@ -234,10 +234,7 @@ fn connect(
         KindChoice::Auto => abs::detect(url, &client)?,
         KindChoice::Fixed(k) => k,
     };
-    let source: Arc<dyn LibrarySource> = match kind {
-        SourceKind::EchoBook => Arc::new(EchoBookSource::new(url, client, store)?),
-        SourceKind::Audiobookshelf => Arc::new(AudiobookshelfSource::new(url, client, store)?),
-    };
+    let source = echobook_core::accounts::new_source(kind, url, client, store)?;
     let status = source.check_server()?;
     Ok((source, status))
 }
@@ -339,8 +336,8 @@ impl ServerForm {
 
         ui.heading("Connect to your server");
         ui.label(
-            "Enter the address of your EchoBook or Audiobookshelf server, the same one you use in \
-             a web browser.",
+            "Enter the address of your library server (EchoBook, Audiobookshelf, Kavita, Komga, \
+             Calibre or Jellyfin) or OPDS catalog, the same one you use in a web browser.",
         );
         ui.add_space(8.0);
         let busy = self.check.is_some();
@@ -357,7 +354,10 @@ impl ServerForm {
                 ui,
                 "Server address",
                 &mut self.url,
-                "https://books.example.com",
+                match self.kind {
+                    KindChoice::Fixed(k) => k.address_hint(),
+                    KindChoice::Auto => "https://books.example.com",
+                },
                 false,
             );
             submit |= enter_pressed(ui, &field);
@@ -481,10 +481,8 @@ impl CredentialsForm {
         if !key_ok {
             self.use_key = false;
         }
-        let user_label = match self.source.kind() {
-            SourceKind::EchoBook => "Username or email",
-            SourceKind::Audiobookshelf => "Username",
-        };
+        let user_label = self.source.kind().username_label();
+        let anonymous_ok = self.source.allows_anonymous();
         card(ui, |ui| {
             if key_ok {
                 ui.horizontal_wrapped(|ui| {
@@ -493,16 +491,18 @@ impl CredentialsForm {
                 });
             }
             if self.use_key {
-                ui.label(
-                    RichText::new(
-                        "Make an API key in Audiobookshelf under Settings → API Keys, then paste \
-                         it here.",
-                    )
-                    .weak(),
-                );
+                ui.label(RichText::new(self.source.kind().api_key_help()).weak());
                 let key = labeled_field(ui, "API key", &mut self.api_key, "", true);
                 submit |= enter_pressed(ui, &key);
             } else {
+                if anonymous_ok {
+                    ui.label(
+                        RichText::new(
+                            "Leave both empty if the catalog doesn't ask you to sign in.",
+                        )
+                        .weak(),
+                    );
+                }
                 let user = labeled_field(ui, user_label, &mut self.username, "", false);
                 submit |= enter_pressed(ui, &user);
                 let pass = labeled_field(ui, "Password", &mut self.password, "", true);
@@ -545,7 +545,9 @@ impl CredentialsForm {
                         source.sign_in_with_key(&key).map(Signed::Key)
                     }));
                 }
-            } else if self.username.trim().is_empty() || self.password.is_empty() {
+            } else if !(anonymous_ok && self.username.trim().is_empty() && self.password.is_empty())
+                && (self.username.trim().is_empty() || self.password.is_empty())
+            {
                 self.error = Some("Enter your username and password.".into());
             } else {
                 self.error = None;

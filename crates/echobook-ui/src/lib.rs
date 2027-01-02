@@ -667,11 +667,17 @@ impl EchoBookUi {
                 username,
                 status,
             } => {
+                // A public catalog, opened without signing in.
+                let display_name = if username.is_empty() {
+                    "Guest".to_string()
+                } else {
+                    String::new()
+                };
                 let saved = SavedAccount {
                     kind: source.kind(),
                     server: source.server_url(),
                     username,
-                    display_name: String::new(),
+                    display_name,
                     store_key: source.store_key().unwrap_or_default(),
                 };
                 if let Err(e) = self.services.accounts.upsert(saved.clone()) {

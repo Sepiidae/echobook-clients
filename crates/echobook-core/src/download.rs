@@ -46,6 +46,85 @@ pub fn cache_path(
         .join(format!("{}.{}", safe(name), safe(ext)))
 }
 
+/// Downloads go in pieces of this size, each its own Range request, so a stalled connection
+/// times out instead of hanging and a broken download resumes where it stopped.
+pub const DOWNLOAD_CHUNK: u64 = 8 * 1024 * 1024;
+/// How long one piece may take.
+pub const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Fetch a file to `dest` in [`DOWNLOAD_CHUNK`]-sized Range requests, resuming a `dest.part`
+/// left by an earlier attempt. `fetch(from, to)` sends one request for bytes `from..=to` (with
+/// whatever sign-in the server needs); a server that ignores Range and sends the whole file is
+/// fine too. `size` is the file's size when known; `progress` is told bytes done and the total.
+pub fn ranged_download(
+    dest: &Path,
+    size: Option<u64>,
+    progress: &dyn Fn(u64, Option<u64>),
+    fetch: &dyn Fn(u64, u64) -> crate::Result<reqwest::blocking::Response>,
+) -> crate::Result<()> {
+    use std::io::Write;
+
+    use crate::Error;
+    use reqwest::StatusCode;
+    use reqwest::header::CONTENT_RANGE;
+
+    let storage = |e: std::io::Error| Error::Storage(e.to_string());
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(storage)?;
+    }
+    let part = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download")
+    ));
+    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut total = size;
+    loop {
+        if total.is_some_and(|t| have >= t) {
+            break;
+        }
+        let end = have + DOWNLOAD_CHUNK - 1;
+        let resp = match fetch(have, end) {
+            // Asked for bytes past the end: the file is complete.
+            Err(Error::Api { status: 416, .. }) if have > 0 => break,
+            other => other?,
+        };
+        let ranged = resp.status() == StatusCode::PARTIAL_CONTENT;
+        if ranged {
+            total = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|n| n.parse().ok())
+                .or(total);
+        } else {
+            // The server ignored the Range: this is the whole file, from the start.
+            have = 0;
+            total = resp.content_length().or(total);
+        }
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(ranged)
+            .write(true)
+            .truncate(!ranged)
+            .open(&part)
+            .map_err(storage)?;
+        let bytes = resp
+            .bytes()
+            .map_err(|e| Error::Network(crate::api::http::error_chain(&e)))?;
+        out.write_all(&bytes).map_err(storage)?;
+        out.flush().map_err(storage)?;
+        have += bytes.len() as u64;
+        progress(have, total);
+        if !ranged || bytes.is_empty() || total.is_none() {
+            break;
+        }
+    }
+    std::fs::rename(&part, dest).map_err(storage)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrackState {
     Waiting,

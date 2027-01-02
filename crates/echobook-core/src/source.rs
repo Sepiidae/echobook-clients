@@ -1,8 +1,9 @@
 //! [`LibrarySource`]: one account on one library server, whatever kind of server it is.
 //!
-//! Two kinds so far: EchoBook ([`crate::echobook`]) and Audiobookshelf ([`crate::abs`]). OPDS
-//! catalogs and the native APIs of other open-source library servers (Kavita, Komga, Calibre,
-//! Jellyfin) come later (#9) as more implementations of the same trait, so the screens, offline
+//! The kinds: EchoBook ([`crate::echobook`]), Audiobookshelf ([`crate::abs`]), any OPDS 1.2 or
+//! 2.0 catalog ([`crate::opds`]), and the native APIs of Kavita ([`crate::kavita`]), Komga
+//! ([`crate::komga`]), the Calibre content server ([`crate::calibre`]) and Jellyfin
+//! ([`crate::jellyfin`]). They are all implementations of the same trait, so the screens, offline
 //! cache and progress queue work the same for all of them.
 //!
 //! Everything here is read-only for library content. The only writes are the user's own state:
@@ -26,15 +27,71 @@ use crate::secret::Secret;
 pub enum SourceKind {
     EchoBook,
     Audiobookshelf,
+    Opds,
+    Kavita,
+    Komga,
+    Calibre,
+    Jellyfin,
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 2] = [SourceKind::EchoBook, SourceKind::Audiobookshelf];
+    pub const ALL: [SourceKind; 7] = [
+        SourceKind::EchoBook,
+        SourceKind::Audiobookshelf,
+        SourceKind::Opds,
+        SourceKind::Kavita,
+        SourceKind::Komga,
+        SourceKind::Calibre,
+        SourceKind::Jellyfin,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             SourceKind::EchoBook => "EchoBook",
             SourceKind::Audiobookshelf => "Audiobookshelf",
+            SourceKind::Opds => "OPDS catalog",
+            SourceKind::Kavita => "Kavita",
+            SourceKind::Komga => "Komga",
+            SourceKind::Calibre => "Calibre",
+            SourceKind::Jellyfin => "Jellyfin",
+        }
+    }
+
+    /// What the sign-in form calls the user name.
+    pub fn username_label(self) -> &'static str {
+        match self {
+            SourceKind::EchoBook => "Username or email",
+            SourceKind::Komga => "Email",
+            _ => "Username",
+        }
+    }
+
+    /// Where the user finds an API key for [`LibrarySource::sign_in_with_key`], when the kind
+    /// of server has them.
+    pub fn api_key_help(self) -> &'static str {
+        match self {
+            SourceKind::Audiobookshelf => {
+                "Make an API key in Audiobookshelf under Settings → API Keys, then paste it here."
+            }
+            SourceKind::Kavita => {
+                "Copy your API key from Kavita's user settings (Account → API Key / OPDS), then \
+                 paste it here."
+            }
+            SourceKind::Komga => {
+                "Make an API key in Komga under Account Settings → API Keys, then paste it here."
+            }
+            SourceKind::Jellyfin => {
+                "Make an API key in Jellyfin's Dashboard under API Keys, then paste it here."
+            }
+            _ => "Paste the API key from the server's settings.",
+        }
+    }
+
+    /// An example of the address to type, for the server form.
+    pub fn address_hint(self) -> &'static str {
+        match self {
+            SourceKind::Opds => "https://books.example.com/opds",
+            _ => "https://books.example.com",
         }
     }
 }
@@ -304,6 +361,61 @@ pub struct DeviceSession {
     pub expires: String,
 }
 
+impl PlaySession {
+    /// A play session made on this device for servers that have none of their own: the book's
+    /// tracks and chapters, starting where the server's progress says. Its id is the item's, so
+    /// [`LibrarySource::sync_playback`] can turn into [`LibrarySource::update_progress`].
+    pub fn from_detail(detail: &ItemDetail) -> Result<Self> {
+        if detail.tracks.is_empty() {
+            return Err(Error::Api {
+                status: 404,
+                detail: "This book has no audio to play.".into(),
+            });
+        }
+        let duration_secs = detail
+            .summary
+            .duration_secs
+            .filter(|d| *d > 0.0)
+            .unwrap_or_else(|| detail.tracks.iter().map(|t| t.duration_secs).sum());
+        let start_secs = detail
+            .progress
+            .as_ref()
+            .filter(|p| !p.finished)
+            .map(|p| p.current_secs)
+            .unwrap_or(0.0);
+        Ok(Self {
+            id: detail.summary.id.clone(),
+            item_id: detail.summary.id.clone(),
+            title: detail.summary.title.clone(),
+            author: (!detail.summary.authors.is_empty()).then(|| detail.summary.authors.clone()),
+            tracks: detail.tracks.clone(),
+            chapters: detail.chapters.clone(),
+            start_secs,
+            duration_secs,
+        })
+    }
+}
+
+impl ListenSync {
+    /// The same position as a progress update, for servers without play sessions.
+    pub fn to_update(&self, changed_ms: i64) -> ProgressUpdate {
+        let progress = if self.duration_secs > 0.0 {
+            (self.current_secs / self.duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ProgressUpdate {
+            current_secs: Some(self.current_secs.max(0.0)),
+            duration_secs: Some(self.duration_secs),
+            progress: Some(progress),
+            finished: None,
+            ebook_location: None,
+            ebook_progress: None,
+            changed_ms,
+        }
+    }
+}
+
 pub trait LibrarySource: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> SourceKind;
 
@@ -326,6 +438,12 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
     }
 
     fn sign_in(&self, username: &str, password: &Secret, device_name: &str) -> Result<SignInStep>;
+
+    /// Whether [`LibrarySource::sign_in`] may be called with an empty username and password (a
+    /// public OPDS catalog, say).
+    fn allows_anonymous(&self) -> bool {
+        false
+    }
 
     /// Whether [`LibrarySource::sign_in_with_key`] works for this kind of server.
     fn supports_api_key(&self) -> bool {
