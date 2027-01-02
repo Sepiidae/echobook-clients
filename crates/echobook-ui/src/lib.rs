@@ -15,6 +15,7 @@ pub mod reader;
 mod remote;
 pub mod shelf;
 pub mod theme;
+mod updates;
 
 pub use account::{FilePicker, Services};
 
@@ -123,6 +124,8 @@ pub struct EchoBookUi {
     /// Adding a server or signing in; shown in the Library section while it lasts.
     flow: Option<Flow>,
     settings_page: SettingsPage,
+    /// Desktop only: checks for new versions (see [`updates`]).
+    updates: Option<updates::Updater>,
     /// A sign-out still telling the server.
     signing_out: Option<Task<echobook_core::Result<()>>>,
     /// Whether the saved active account has been opened.
@@ -196,6 +199,10 @@ impl EchoBookUi {
         services: Services,
     ) -> Self {
         let prefs = services.recents.prefs();
+        let updates = match (platform, &services.data_dir) {
+            (Platform::Desktop, Some(dir)) => Some(updates::Updater::new(dir.clone())),
+            _ => None,
+        };
         Self {
             section: Section::Library,
             entitlements,
@@ -206,6 +213,7 @@ impl EchoBookUi {
             connected: None,
             flow: None,
             settings_page: SettingsPage::Main,
+            updates,
             signing_out: None,
             started: false,
             viewer: None,
@@ -657,6 +665,9 @@ impl EchoBookUi {
             self.start(ctx);
         }
         self.poll_fetching(ctx);
+        if let Some(u) = &mut self.updates {
+            u.poll(ctx, (self.services.metered)());
+        }
         self.poll_offline();
         self.enforce_budget(false);
         self.flush_progress(ctx);
@@ -890,6 +901,9 @@ impl EchoBookUi {
                         720.0
                     };
                     ui.set_max_width(ui.available_width().min(cap));
+                    if let Some(u) = &mut self.updates {
+                        u.banner(ui);
+                    }
                     match self.section {
                         Section::Library => self.library(ui),
                         Section::Continue => self.continue_section(ui),
@@ -2293,6 +2307,9 @@ impl EchoBookUi {
             }
         });
         self.storage_settings(ui);
+        if let Some(u) = &mut self.updates {
+            u.settings(ui);
+        }
         card(ui, |ui| {
             ui.label(RichText::new("Supporter").strong());
             if self.entitlements.is_supporter() {

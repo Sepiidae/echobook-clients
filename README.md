@@ -42,13 +42,16 @@ metadata editing happen in [echobook-web](https://github.com/Sepiidae/echobook-w
   it under Downloads. Books opened from a server are cached too, and progress made offline is
   queued and sent later.
 - **Your own files:** open EPUB, CBZ and audio files from your device; they stay under Recent.
+- **Update checks (desktop):** on start and once a day the app looks for a newer release on
+  GitHub, shows "Update available" with the release notes, and lets you download it (checked
+  against the release's SHA-256 list) or skip that version. See [Updates](#updates).
 - **Accessible by design:** readable contrast checked by tests (reader text meets WCAG AAA),
   dark (the default), light or system appearance, labels for screen readers through AccessKit on desktop, and
   keyboard control of the reader and player.
 
 **Planned** (see the [plan](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md))
 
-- PDF reading, installers (MSI, dmg, deb, rpm) with automatic updates, and iOS.
+- PDF reading, installers (MSI, dmg, deb, rpm) that install updates in place (Velopack), and iOS.
 - Screen-reader support on Android, and reader typography (fonts, margins, spacing).
 
 ## Code layout
@@ -169,6 +172,37 @@ To try the reader and player on a phone, `packaging/android/make-test-media.py D
 original content. Push them with `adb push DIR/. /sdcard/Download/echobook-test/`. To sign in to a
 server on your computer, run it on a port (`echobook serve --port 18080`), then
 `adb reverse tcp:18080 tcp:18080`, and use `http://127.0.0.1:18080` in the app.
+
+## Updates
+
+**Users (Windows, macOS, Linux desktop app).** Settings → Updates has three choices:
+
+- **Notify only** (the default): the app checks when it starts and once a day, and shows an
+  "Update available" card with the release notes. Choose *Download and verify*, *Skip this
+  version* or *Remind me later*.
+- **Automatic:** the same, but the update is downloaded and verified in the background. You still
+  decide when to install; nothing is replaced silently.
+- **Off:** the app never contacts GitHub on its own. *Check now* still works.
+
+No automatic check runs on a metered connection, and being offline is not an error: the app
+tries again an hour later. Every download is compared with the release's `SHA256SUMS`; a file
+that is missing from that list or doesn't match is deleted and never offered. Today a verified
+update is a zip in the app's data folder (`updates/`) that you unpack over the installed app;
+the installers (MSI, dmg/.app, AppImage) will install it in place once they ship.
+
+**Admins.** The feed is the latest non-draft, non-prerelease GitHub release of
+`Sepiidae/echobook-clients`; the app only reads public release data (no account or token) and
+sends no personal data. Settings live in `update.json` in the data folder (`mode`: `automatic`,
+`notify` or `off`; `last_check`; `skipped`). To switch updates off for a whole fleet, ship that
+file with `"mode": "off"`. Allow `api.github.com` and `github.com` through firewalls.
+**deb and rpm installs should be updated with the package manager** (`apt`, `dnf`); set the mode to
+*Off* there so the app doesn't offer a second route. The same text belongs in the install section
+of `docs/guide/apps.md` in [Sepiidae/echobook](https://github.com/Sepiidae/echobook).
+
+**Maintainers.** A `v*` tag publishes the zips plus `SHA256SUMS` (release workflow); the release
+body becomes the notes in the app. The app needs both the asset named
+`echobook-desktop-<tag>-<platform>.zip` and `SHA256SUMS`. The update logic is in
+`crates/echobook-core/src/update.rs` and is tested against a mock feed.
 
 ## Supporting the project
 

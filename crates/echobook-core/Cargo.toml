@@ -16,6 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 ed25519-dalek = "2"
 data-encoding = "2"
+sha2 = "0.10"
 # HTTP: blocking reqwest (it runs its own runtime thread), TLS by rustls with the ring provider (no
 # OpenSSL, no aws-lc build), trusting the system's root certificates.
 # reqwest 0.12 rather than 0.13: 0.13's rustls support always pulls in rustls-platform-verifier

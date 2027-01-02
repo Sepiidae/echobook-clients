@@ -73,7 +73,7 @@ pub fn version_at_least(found: &str, minimum: &str) -> bool {
     parse_version(found.trim().trim_start_matches('v')) >= parse_version(minimum)
 }
 
-fn parse_version(v: &str) -> Vec<u64> {
+pub(crate) fn parse_version(v: &str) -> Vec<u64> {
     v.split(['-', '+'])
         .next()
         .unwrap_or_default()
