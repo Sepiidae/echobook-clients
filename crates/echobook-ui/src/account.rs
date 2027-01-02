@@ -737,6 +737,13 @@ impl Connected {
         }
     }
 
+    /// Keep cover thumbnails under the app's cache folder, so they load quickly next time and
+    /// show offline.
+    pub fn keep_covers_in(&mut self, cache_dir: &std::path::Path) {
+        let account = format!("{}|{}", self.saved.server, self.saved.store_key);
+        self.covers.keep_on_disk(cache_dir.join("covers"), &account);
+    }
+
     /// Start loading whatever hasn't been loaded. The compatibility check runs first on every
     /// start, as the AGENTS rules require, but doesn't block reading.
     pub fn load(&mut self, ctx: &Context) {
@@ -923,11 +930,18 @@ impl Connected {
                 retry = ui.button("Refresh").clicked();
             }
             Loadable::Ready(list) => {
-                if let Some(i) = crate::shelf::grid(ui, list.len(), 180.0, None, |ui, i, w| {
-                    let lib = &list[i];
-                    let detail = lib.access.clone().unwrap_or_default();
-                    crate::shelf::name_card(ui, w, "🏛", &lib.name, &detail)
-                }) {
+                if let Some(i) = crate::shelf::grid(
+                    ui,
+                    list.len(),
+                    180.0,
+                    None,
+                    |_| crate::shelf::NAME_CARD_HEIGHT,
+                    |ui, i, w| {
+                        let lib = &list[i];
+                        let detail = lib.access.clone().unwrap_or_default();
+                        crate::shelf::name_card(ui, w, "🏛", &lib.name, &detail)
+                    },
+                ) {
                     open = Some(list[i].clone());
                 }
                 retry = ui.button("Refresh").clicked();

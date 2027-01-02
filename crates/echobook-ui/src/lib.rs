@@ -612,6 +612,7 @@ impl EchoBookUi {
         match saved.open(self.services.client.clone(), self.services.store.clone()) {
             Ok(source) => {
                 let mut c = Connected::new(source, saved, None);
+                c.keep_covers_in(&self.services.cache_dir);
                 c.load(ctx);
                 self.connected = Some(c);
                 self.flow = None;
@@ -725,6 +726,7 @@ impl EchoBookUi {
                     self.notice = Some(format!("Couldn't save the list of accounts: {e}"));
                 }
                 let mut c = Connected::new(source, saved, status);
+                c.keep_covers_in(&self.services.cache_dir);
                 c.load(ctx);
                 self.connected = Some(c);
                 self.flow = None;
