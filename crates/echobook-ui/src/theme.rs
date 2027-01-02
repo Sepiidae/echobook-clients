@@ -152,9 +152,11 @@ pub fn visuals(dark: bool) -> Visuals {
     v
 }
 
-/// Apply Material visuals and spacing to both of egui's themes, so following the system's
-/// light/dark setting keeps the Material look.
+/// Apply Material visuals and spacing to both of egui's themes, so either keeps the Material
+/// look.
 pub fn install(ctx: &egui::Context) {
+    // Dark by default, like the web app; Settings → Appearance switches to light or the system's.
+    ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Light, visuals(false));
     ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
     ctx.all_styles_mut(|style| {
