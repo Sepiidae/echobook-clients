@@ -80,9 +80,6 @@ impl SourceKind {
             SourceKind::Komga => {
                 "Make an API key in Komga under Account Settings → API Keys, then paste it here."
             }
-            SourceKind::Jellyfin => {
-                "Make an API key in Jellyfin's Dashboard under API Keys, then paste it here."
-            }
             _ => "Paste the API key from the server's settings.",
         }
     }
