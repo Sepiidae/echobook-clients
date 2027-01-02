@@ -24,12 +24,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{EchoBookSource, path_id};
-use crate::api::http::{CHUNK_TIMEOUT, download_resumable, error_chain};
+use crate::api::http::error_chain;
 use crate::api::library::{
     AuthorOut, BookDetail, BookOut, BookPage, BookmarkIn, BookmarkOut, ContinueOut, ListPage,
     PersonOut, ProgressConflict, ProgressIn, ProgressOut, SeriesOut,
 };
 use crate::date::parse_rfc3339_ms;
+use crate::download::{CHUNK_TIMEOUT, ranged_download};
 use crate::error::{Error, Result};
 use crate::progress::{epub_cfi, page_from_location, spine_from_cfi};
 use crate::source::{
@@ -437,7 +438,7 @@ impl EchoBookSource {
         dest: &std::path::Path,
         progress: &dyn Fn(u64, Option<u64>),
     ) -> Result<()> {
-        download_resumable(dest, file.size, progress, |start, end| {
+        ranged_download(dest, file.size, progress, &|start, end| {
             self.authed(|t| {
                 let req = self
                     .http
