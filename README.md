@@ -48,7 +48,7 @@ metadata editing happen in [echobook-web](https://github.com/Sepiidae/echobook-w
 
 **Planned** (see the [plan](https://github.com/Sepiidae/echobook/blob/main/docs/ARCHITECTURE.md))
 
-- PDF reading, installers (MSI, dmg, deb, rpm) with automatic updates, and iOS.
+- PDF reading, installers (MSI, dmg) with automatic updates, and iOS.
 - Screen-reader support on Android, and reader typography (fonts, margins, spacing).
 
 ## Code layout
@@ -117,7 +117,24 @@ ECHOBOOK_ABS_URL=https://abs.example.com ECHOBOOK_ABS_USER=… ECHOBOOK_ABS_PASS
 
 ## Build
 
-Linux needs `libxkbcommon-dev libgl1-mesa-dev libasound2-dev` (ALSA, for sound).
+### Linux packages
+
+Each release has `echobook_<version>_amd64.deb`, `echobook-<version>.x86_64.rpm` and
+`EchoBook-<version>-x86_64.AppImage` next to the zip (x86_64 only for now).
+
+```sh
+sudo apt install ./echobook_<version>_amd64.deb     # Debian, Ubuntu, Mint
+sudo dnf install ./echobook-<version>.x86_64.rpm    # Fedora, openSUSE (zypper)
+chmod +x EchoBook-<version>-x86_64.AppImage && ./EchoBook-<version>-x86_64.AppImage
+```
+
+The packages add an EchoBook entry to the app menu and depend on libxkbcommon, OpenGL and ALSA
+(`pipewire-alsa` is recommended for sound on PipeWire systems). `echobook --version` checks the
+install. Build them locally with `packaging/linux/build.sh` (needs `nfpm` and `appimagetool`).
+The user-guide install section (`docs/guide/apps.md` in Sepiidae/echobook) needs the same steps:
+a linked docs PR is required before release.
+
+Linux builds need `libxkbcommon-dev libgl1-mesa-dev libasound2-dev` (ALSA, for sound).
 
 ```sh
 cargo run -p echobook-desktop

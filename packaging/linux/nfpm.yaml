@@ -1,0 +1,40 @@
+# Used by packaging/linux/build.sh (nfpm, run as a separate program). VERSION and ARCH come from
+# the environment; the staging directory is ./stage.
+name: echobook
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: sound
+maintainer: EchoBook <noreply@users.noreply.github.com>
+description: |
+  EchoBook desktop app: read ebooks and listen to audiobooks from your own server.
+homepage: https://github.com/Sepiidae/echobook-clients
+license: MIT
+contents:
+  - src: stage/echobook
+    dst: /usr/bin/echobook
+    file_info: { mode: 0755 }
+  - src: echobook.desktop
+    dst: /usr/share/applications/echobook.desktop
+  - src: stage/echobook.png
+    dst: /usr/share/icons/hicolor/1024x1024/apps/echobook.png
+  - src: ../../LICENSE
+    dst: /usr/share/doc/echobook/LICENSE
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libxkbcommon0
+      - libgl1
+      - libasound2 | libasound2t64
+    recommends:
+      - pipewire-alsa | pulseaudio
+      - libwayland-client0
+  rpm:
+    depends:
+      - libxkbcommon
+      - mesa-libGL
+      - alsa-lib
+    recommends:
+      - pipewire-alsa
+      - libwayland-client
