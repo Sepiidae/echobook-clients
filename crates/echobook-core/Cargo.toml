@@ -24,6 +24,8 @@ data-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-manual-roots-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 httpdate = "1"
+# OPDS 1 catalogs are Atom XML (MIT). The reader crate already uses it for EPUB.
+quick-xml = "0.41"
 # Refresh tokens: keyring-rs (MIT OR Apache-2.0) and its platform stores, with an encrypted-file
 # fallback (ChaCha20-Poly1305) where no store works.
 keyring-core = "1"

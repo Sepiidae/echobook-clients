@@ -10,6 +10,7 @@ pub mod api;
 pub mod calibre;
 pub mod credential;
 pub mod date;
+pub mod detect;
 pub mod download;
 pub mod echobook;
 pub mod error;

@@ -7,7 +7,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use echobook_core::abs;
 use echobook_core::accounts::{Accounts, SavedAccount};
 use echobook_core::echobook::{ClientInfo, default_device_name};
 use echobook_core::meta::{Compatibility, Platform as CorePlatform};
@@ -148,7 +147,7 @@ type Checked = (Arc<dyn LibrarySource>, ServerStatus);
 /// Which kind of server the user says they're adding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KindChoice {
-    /// Ask the server (`/status` answers for Audiobookshelf; anything else is EchoBook).
+    /// Ask the server what it is ([`echobook_core::detect::detect`]).
     Auto,
     Fixed(SourceKind),
 }
@@ -231,7 +230,7 @@ fn connect(
     store: Arc<dyn SecretStore>,
 ) -> Result<Checked> {
     let kind = match choice {
-        KindChoice::Auto => abs::detect(url, &client)?,
+        KindChoice::Auto => echobook_core::detect::detect(url, &client)?,
         KindChoice::Fixed(k) => k,
     };
     let source = echobook_core::accounts::new_source(kind, url, client, store)?;
@@ -343,13 +342,21 @@ impl ServerForm {
         let busy = self.check.is_some();
         let mut submit = std::mem::take(&mut self.submit_now);
         card(ui, |ui| {
-            ui.label("Server type");
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.kind, KindChoice::Auto, "Detect automatically");
-                for kind in SourceKind::ALL {
-                    ui.selectable_value(&mut self.kind, KindChoice::Fixed(kind), kind.label());
-                }
-            });
+            let label = ui.label("Server type");
+            let current = match self.kind {
+                KindChoice::Auto => "Detect automatically",
+                KindChoice::Fixed(k) => k.label(),
+            };
+            egui::ComboBox::from_id_salt("server-kind")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.kind, KindChoice::Auto, "Detect automatically");
+                    for kind in SourceKind::ALL {
+                        ui.selectable_value(&mut self.kind, KindChoice::Fixed(kind), kind.label());
+                    }
+                })
+                .response
+                .labelled_by(label.id);
             let field = labeled_field(
                 ui,
                 "Server address",
