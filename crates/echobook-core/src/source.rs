@@ -278,6 +278,50 @@ pub struct Bookmark {
     pub created_ms: i64,
 }
 
+/// Where a bookmark or highlight is, as whichever reader made it wrote it down.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    /// In an EPUB: the spine item (by index, or by the chapter file's path when the other reader
+    /// only kept that), and how far into it.
+    Epub {
+        spine: Option<usize>,
+        href: Option<String>,
+        /// Characters into the chapter's text, as our reader counts them.
+        offset: Option<usize>,
+        /// 0.0–1.0 through the chapter.
+        progression: Option<f64>,
+    },
+    /// A page of a comic or PDF, counted from 0.
+    Page(usize),
+    /// Seconds into the audiobook.
+    Audio(f64),
+}
+
+/// A bookmark or highlight made on any device, the web app included.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Annotation {
+    pub id: String,
+    pub item_id: String,
+    pub highlight: bool,
+    pub place: Option<Place>,
+    /// The highlighted words.
+    pub text: Option<String>,
+    pub note: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    /// Deleted on another device (only in [`LibrarySource::changes_since`]).
+    pub deleted: bool,
+}
+
+/// What changed on the server since a cursor: see [`LibrarySource::changes_since`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Changes {
+    pub progress: Vec<MediaProgress>,
+    pub annotations: Vec<Annotation>,
+    /// Pass back next time. Opaque; the server's cursor may lag, so some changes come twice.
+    pub cursor: Option<String>,
+}
+
 /// A book with what is needed to read or play it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemDetail {
@@ -564,6 +608,16 @@ pub trait LibrarySource: Send + Sync + std::fmt::Debug {
 
     fn update_progress(&self, _item_id: &str, _update: &ProgressUpdate) -> Result<()> {
         Err(Error::Unsupported("progress sync yet"))
+    }
+
+    /// Every bookmark and highlight in a book, ebook places included.
+    fn annotations(&self, _item_id: &str) -> Result<Vec<Annotation>> {
+        Err(Error::Unsupported("highlights yet"))
+    }
+
+    /// Progress and annotations changed since `cursor` (everything when `None`), in every book.
+    fn changes_since(&self, _cursor: Option<&str>) -> Result<Changes> {
+        Err(Error::Unsupported("syncing changes yet"))
     }
 
     fn bookmarks(&self, _item_id: &str) -> Result<Vec<Bookmark>> {

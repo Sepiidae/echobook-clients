@@ -32,7 +32,8 @@ use remote::{Fetching, RemotePlayback};
 use echobook_core::accounts::SavedAccount;
 use echobook_core::features::{Entitlements, Feature, Locked, SPONSOR_URL};
 use echobook_core::locator::Position;
-use echobook_core::recents::{ItemKind, ReaderPrefs, RecentItem};
+use echobook_core::recents::{AppTheme, ItemKind, ReaderPrefs, RecentItem};
+use echobook_core::source::Place;
 use echobook_core::task::Task;
 use egui::{Align, Button, Color32, Layout, RichText, Sense, Ui};
 
@@ -145,6 +146,13 @@ pub struct EchoBookUi {
     picking: Option<Task<Vec<PathBuf>>>,
     /// Books being downloaded for offline use.
     offline_jobs: Vec<OfflineJob>,
+    /// Where to go once the ebook being opened is open (a highlight or bookmark).
+    pending_place: Option<Place>,
+    /// Fetching what changed on the server since the last sync.
+    syncing: Option<Task<echobook_core::Result<echobook_core::source::Changes>>>,
+    last_sync: Option<Instant>,
+    /// The active account's server can't list changes; don't ask again this session.
+    sync_unsupported: bool,
 }
 
 /// A whole book being downloaded to keep on the device.
@@ -185,6 +193,10 @@ impl EchoBookUi {
             bookmarking: None,
             picking: None,
             offline_jobs: Vec::new(),
+            pending_place: None,
+            syncing: None,
+            last_sync: None,
+            sync_unsupported: false,
         }
     }
 
@@ -579,6 +591,8 @@ impl EchoBookUi {
     /// Open the saved active account, if there is one; otherwise ask for a server.
     fn start(&mut self, ctx: &egui::Context) {
         self.started = true;
+        // The theme chosen last time (dark on first run).
+        ctx.set_theme(theme::preference(self.prefs.app_theme));
         self.connected = None;
         let Some(saved) = self.services.accounts.active().cloned() else {
             self.flow = Some(Flow::add_server(false));
@@ -606,6 +620,7 @@ impl EchoBookUi {
         self.poll_fetching(ctx);
         self.poll_offline();
         self.flush_progress(ctx);
+        self.sync_changes(ctx);
         if let Some(task) = &mut self.bookmarking
             && let Some(result) = task.poll()
         {
@@ -710,6 +725,10 @@ impl EchoBookUi {
         let Some(c) = self.connected.take() else {
             return;
         };
+        let _ = self.services.sync.forget(&c.saved.store_key);
+        self.syncing = None;
+        self.last_sync = None;
+        self.sync_unsupported = false;
         let source = c.source.clone();
         let ctx2 = ctx.clone();
         self.signing_out = Some(Task::spawn(
@@ -727,6 +746,9 @@ impl EchoBookUi {
         }
         self.settings_page = SettingsPage::Main;
         self.section = Section::Library;
+        self.syncing = None;
+        self.last_sync = None;
+        self.sync_unsupported = false;
         self.start(ctx);
     }
 
@@ -924,6 +946,12 @@ impl EchoBookUi {
         }
         let source = c.source.clone();
         let account = c.saved.store_key.clone();
+        // Opening at a bookmark is reading, with somewhere to go once the book is open.
+        let (action, place) = match action {
+            BrowseAction::ReadAt(detail, place) => (BrowseAction::Read(detail), Some(place)),
+            other => (other, None),
+        };
+        self.pending_place = place;
         match action {
             BrowseAction::Download(detail) => {
                 self.download_offline(source, account, detail, ctx);
@@ -975,7 +1003,9 @@ impl EchoBookUi {
             }
             BrowseAction::Listen(detail) => (detail, None),
             BrowseAction::ListenFrom(detail, secs) => (detail, Some(secs)),
-            BrowseAction::Download(_) | BrowseAction::RemoveDownload(_) => return,
+            BrowseAction::Download(_)
+            | BrowseAction::RemoveDownload(_)
+            | BrowseAction::ReadAt(..) => return,
         };
         // One play session at a time: end the one playing now.
         if self.remote.is_some() {
@@ -1178,7 +1208,10 @@ impl EchoBookUi {
                     ))
                 }
                 Some(Ok(())) => self.open_remote_ebook(&account, &detail, path),
-                Some(Err(e)) => self.notice = Some(format!("Couldn't download the ebook: {e}")),
+                Some(Err(e)) => {
+                    self.pending_place = None;
+                    self.notice = Some(format!("Couldn't download the ebook: {e}"));
+                }
             },
             Fetching::Session {
                 detail,
@@ -1346,6 +1379,57 @@ impl EchoBookUi {
     /// Open a downloaded ebook, linked to its book on the server, at the newer of the two
     /// positions (latest update wins).
     fn open_remote_ebook(&mut self, account: &str, detail: &ItemDetail, path: PathBuf) {
+        self.open_remote_ebook_at_progress(account, detail, path);
+        if let Some(place) = self.pending_place.take() {
+            self.go_to_place(&place);
+        }
+    }
+
+    /// Move the open reader to a place a bookmark or highlight points at.
+    fn go_to_place(&mut self, place: &Place) {
+        match (&mut self.viewer, place) {
+            (
+                Some(Viewer::Epub(v)),
+                Place::Epub {
+                    spine,
+                    href,
+                    offset,
+                    progression,
+                },
+            ) => {
+                let spine = spine.or_else(|| {
+                    let href = href.as_deref()?;
+                    let href = href.split('#').next().unwrap_or(href);
+                    v.book().spine.iter().position(|s| {
+                        s.href == href
+                            || s.href.ends_with(&format!("/{href}"))
+                            || href.ends_with(&format!("/{}", s.href))
+                    })
+                });
+                let Some(spine) = spine else {
+                    return;
+                };
+                let spine = spine.min(v.book().spine.len().saturating_sub(1));
+                v.go(echobook_core::locator::TextLocator::new(spine, 0));
+                let chars = v.chapter().chars;
+                let at = offset.unwrap_or_else(|| {
+                    (progression.unwrap_or(0.0).clamp(0.0, 1.0) * chars as f64) as usize
+                });
+                if at > 0 {
+                    v.go(echobook_core::locator::TextLocator::new(
+                        spine,
+                        at.min(chars),
+                    ));
+                }
+            }
+            (Some(Viewer::Comic(v)), Place::Page(page)) => {
+                v.page = (*page).min(v.page_count().saturating_sub(1));
+            }
+            _ => {}
+        }
+    }
+
+    fn open_remote_ebook_at_progress(&mut self, account: &str, detail: &ItemDetail, path: PathBuf) {
         self.open_files(vec![path.clone()]);
         if self.viewer.is_none() {
             return;
@@ -1471,6 +1555,54 @@ impl EchoBookUi {
         if let Err(e) = self.services.progress.push(account, item_id, update) {
             self.notice = Some(format!("Couldn't save your progress to send later: {e}"));
         }
+    }
+
+    /// Now and then, ask the active account's server what changed elsewhere (progress,
+    /// bookmarks, highlights) since the last time, and refresh what is on screen.
+    fn sync_changes(&mut self, ctx: &egui::Context) {
+        if let Some(task) = &mut self.syncing {
+            let Some(result) = task.poll() else {
+                return;
+            };
+            self.syncing = None;
+            let Some(c) = &mut self.connected else {
+                return;
+            };
+            match result {
+                Ok(changes) => {
+                    let applied = self.services.sync.apply(&c.saved.store_key, changes);
+                    if let Ok(applied) = applied
+                        && !applied.is_empty()
+                    {
+                        c.changed_elsewhere(ctx, &applied);
+                    }
+                }
+                Err(echobook_core::Error::Unsupported(_)) => self.sync_unsupported = true,
+                Err(_) => {}
+            }
+        }
+        let Some(c) = &self.connected else {
+            return;
+        };
+        if self.sync_unsupported
+            || !matches!(
+                c.status.ready().map(|s| &s.compatibility),
+                Some(Compatibility::Ok)
+            )
+            || self
+                .last_sync
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.last_sync = Some(Instant::now());
+        let source = c.source.clone();
+        let cursor = self.services.sync.cursor(&c.saved.store_key);
+        let ctx = ctx.clone();
+        self.syncing = Some(Task::spawn(
+            move || ctx.request_repaint(),
+            move || source.changes_since(cursor.as_deref()),
+        ));
     }
 
     /// Send queued progress to the active account's server now and then, once it has said it
@@ -1716,14 +1848,19 @@ impl EchoBookUi {
         self.account_card(ui);
         card(ui, |ui| {
             ui.label(RichText::new("Appearance").strong());
-            let ctx = ui.ctx().clone();
-            let mut pref = ctx.options(|o| o.theme_preference);
+            let mut pref = self.prefs.app_theme;
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut pref, egui::ThemePreference::System, "System");
-                ui.selectable_value(&mut pref, egui::ThemePreference::Light, "Light");
-                ui.selectable_value(&mut pref, egui::ThemePreference::Dark, "Dark");
+                ui.selectable_value(&mut pref, AppTheme::System, "System");
+                ui.selectable_value(&mut pref, AppTheme::Light, "Light");
+                ui.selectable_value(&mut pref, AppTheme::Dark, "Dark");
             });
-            ctx.set_theme(pref);
+            if pref != self.prefs.app_theme {
+                self.prefs.app_theme = pref;
+                ui.ctx().set_theme(theme::preference(pref));
+                if let Err(e) = self.services.recents.set_prefs(self.prefs) {
+                    self.notice = Some(format!("Couldn't save the setting: {e}"));
+                }
+            }
         });
         card(ui, |ui| {
             ui.label(RichText::new("Supporter").strong());
@@ -2878,7 +3015,7 @@ mod tests {
             &mut server,
             "GET",
             &format!("/api/v1/books/{first}/progress"),
-            progress,
+            progress.clone(),
         );
         server
             .mock(
@@ -2895,6 +3032,32 @@ mod tests {
                     .as_str(),
             )
             .with_body(crate::fixtures::epub3())
+            .create();
+        let highlight = json!({"id": "5b0c3c38-0000-4000-8000-0000000000e1", "book_id": first,
+            "kind": "highlight", "file_id": null,
+            "locator": {"type": "epub", "href": "text/ch2.xhtml", "progression": 0.0},
+            "end_locator": null, "text": "words from the web", "note": null, "color": "yellow",
+            "created_at": "2027-01-01T10:00:00Z", "updated_at": "2027-01-01T10:00:00Z",
+            "deleted": false, "deleted_at": null});
+        json_mock(
+            &mut server,
+            "GET",
+            &format!("/api/v1/books/{first}/bookmarks"),
+            json!([highlight]),
+        );
+        server
+            .mock("GET", "/api/v1/me/progress")
+            .match_query(mockito::Matcher::Any)
+            .with_header("content-type", "application/json")
+            .with_header("EchoBook-Cursor", "p1")
+            .with_body(json!([progress]).to_string())
+            .create();
+        server
+            .mock("GET", "/api/v1/me/bookmarks")
+            .match_query(mockito::Matcher::Any)
+            .with_header("content-type", "application/json")
+            .with_header("EchoBook-Cursor", "b1")
+            .with_body(json!([highlight]).to_string())
             .create();
         (server, first)
     }
@@ -3037,6 +3200,18 @@ mod tests {
         assert!(labels.contains(&"📖 Read"));
         assert!(labels.contains(&"⬇ Download"));
         assert!(labels.iter().any(|l| l.starts_with("50% read")));
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.starts_with("Highlights and bookmarks (1)")),
+            "{labels:?}"
+        );
+
+        // The server's change feed was read, and the cursor kept for next time.
+        frames_until(&mut app, &ctx, |a| {
+            let key = &a.connected.as_ref().unwrap().saved.store_key;
+            a.services.sync.cursor(key).is_some()
+        });
 
         let detail = {
             let view = app.connected.as_ref().unwrap().open.as_ref().unwrap();
@@ -3063,7 +3238,93 @@ mod tests {
             matches!(a.viewer, Some(Viewer::Epub(_)))
         });
 
+        // A highlight made on the web opens the reader at its chapter (the second).
+        app.viewer = None;
+        let annotation = echobook_core::source::Place::Epub {
+            spine: None,
+            href: Some("text/ch2.xhtml".into()),
+            offset: None,
+            progression: Some(0.0),
+        };
+        let detail = {
+            let view = app.connected.as_ref().unwrap().open.as_ref().unwrap();
+            view.item().unwrap().detail.ready().unwrap().clone()
+        };
+        app.browse_action(BrowseAction::ReadAt(Box::new(detail), annotation), &ctx);
+        let Some(Viewer::Epub(v)) = &app.viewer else {
+            panic!("the reader didn't open")
+        };
+        assert_eq!(v.position.spine, 1);
+
         app.browse_action(BrowseAction::RemoveDownload(first.clone()), &ctx);
         assert!(!app.offline_state().saved.contains(&first));
+    }
+
+    /// The theme chosen in Settings is saved with the other settings and comes back after a
+    /// restart; the first run is dark.
+    #[test]
+    fn the_chosen_theme_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_in = |dir: &std::path::Path| {
+            let mut services = Services::in_memory(echobook_core::meta::Platform::Desktop);
+            services.recents = echobook_core::recents::Recents::load(dir);
+            EchoBookUi::new(Platform::Desktop, Entitlements::free(), None, services)
+        };
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        ctx.enable_accesskit();
+        let mut app = app_in(dir.path());
+        app.section = Section::Settings;
+        let size = egui::vec2(1024.0, 900.0);
+        widgets(&mut app, &ctx, size);
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Dark
+        );
+        let all = widgets(&mut app, &ctx, size);
+        let light = all
+            .iter()
+            .find(|(l, _)| l == "Light")
+            .map(|(_, r)| r.center())
+            .expect("the Light choice");
+        for events in [
+            vec![egui::Event::PointerMoved(light)],
+            vec![egui::Event::PointerButton {
+                pos: light,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: light,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show(ui),
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Light
+        );
+
+        // A restart: a new context, the same saved settings.
+        let ctx = egui::Context::default();
+        EchoBookUi::setup(&ctx);
+        let mut app = app_in(dir.path());
+        frame(&mut app, &ctx, 800.0);
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Light
+        );
     }
 }

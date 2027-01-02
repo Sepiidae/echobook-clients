@@ -137,6 +137,22 @@ pub struct ReaderPrefs {
     pub comic_fit: ComicFit,
     /// Show two comic pages side by side.
     pub comic_spread: bool,
+    /// The app's light or dark look. Kept here, with the other settings, so it survives a
+    /// restart; files saved before it existed get the default (dark).
+    #[serde(default)]
+    pub app_theme: AppTheme,
+}
+
+/// The app's colour scheme, chosen in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppTheme {
+    /// Follow the system's light or dark setting.
+    System,
+    Light,
+    /// The first-run default, like the web app.
+    #[default]
+    Dark,
 }
 
 impl Default for ReaderPrefs {
@@ -146,6 +162,7 @@ impl Default for ReaderPrefs {
             theme: PageTheme::Light,
             comic_fit: ComicFit::Page,
             comic_spread: false,
+            app_theme: AppTheme::Dark,
         }
     }
 }
@@ -319,15 +336,27 @@ mod tests {
         assert_eq!(item.position, Some(Position::Text(TextLocator::new(2, 40))));
         assert_eq!(r.list()[0].path, book);
         r.remove(&book).unwrap();
+        assert_eq!(r.prefs().app_theme, AppTheme::Dark);
         r.set_prefs(ReaderPrefs {
             theme: PageTheme::Sepia,
+            app_theme: AppTheme::Light,
             ..ReaderPrefs::default().with_font_scale(9.0)
         })
         .unwrap();
         let r = Recents::load(dir.path());
         assert_eq!(r.list().len(), 1);
         assert_eq!(r.prefs().theme, PageTheme::Sepia);
+        assert_eq!(r.prefs().app_theme, AppTheme::Light);
         assert_eq!(r.prefs().font_scale, ReaderPrefs::MAX_SCALE);
+    }
+
+    #[test]
+    fn settings_saved_before_the_app_theme_load() {
+        let old =
+            r#"{"font_scale": 1.5, "theme": "sepia", "comic_fit": "page", "comic_spread": false}"#;
+        let prefs: ReaderPrefs = serde_json::from_str(old).unwrap();
+        assert_eq!(prefs.app_theme, AppTheme::Dark);
+        assert_eq!(prefs.font_scale, 1.5);
     }
 
     #[test]

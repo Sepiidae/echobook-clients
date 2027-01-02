@@ -31,9 +31,9 @@ use crate::error::{Error, Result};
 use crate::meta::{Platform, ServerMeta};
 use crate::secret::Secret;
 use crate::source::{
-    AccountInfo, Bookmark, Browse, Challenge, ContinueItem, DeviceSession, Group, ItemDetail,
-    ItemSummary, Library, LibrarySource, ListenSync, MediaFile, MediaProgress, Page, PlaySession,
-    ProgressUpdate, SearchResults, ServerStatus, SignInStep, SourceKind,
+    AccountInfo, Annotation, Bookmark, Browse, Challenge, Changes, ContinueItem, DeviceSession,
+    Group, ItemDetail, ItemSummary, Library, LibrarySource, ListenSync, MediaFile, MediaProgress,
+    Page, PlaySession, ProgressUpdate, SearchResults, ServerStatus, SignInStep, SourceKind,
 };
 use crate::store::SecretStore;
 
@@ -539,6 +539,14 @@ impl LibrarySource for EchoBookSource {
 
     fn bookmarks(&self, item_id: &str) -> Result<Vec<Bookmark>> {
         self.audio_bookmarks(item_id)
+    }
+
+    fn annotations(&self, item_id: &str) -> Result<Vec<Annotation>> {
+        self.all_annotations(item_id)
+    }
+
+    fn changes_since(&self, cursor: Option<&str>) -> Result<Changes> {
+        self.changes(cursor)
     }
 
     fn add_bookmark(&self, item_id: &str, time_secs: f64, title: &str) -> Result<Bookmark> {

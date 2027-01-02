@@ -34,9 +34,24 @@ use crate::download::{CHUNK_TIMEOUT, ranged_download};
 use crate::error::{Error, Result};
 use crate::progress::{epub_cfi, page_from_location, spine_from_cfi};
 use crate::source::{
-    Bookmark, Browse, ChapterInfo, ContinueItem, Group, ItemDetail, ItemKind, ItemSummary,
-    ListenSync, MediaFile, MediaProgress, Page, PlaySession, ProgressUpdate, SearchResults,
+    Annotation, Bookmark, Browse, Changes, ChapterInfo, ContinueItem, Group, ItemDetail, ItemKind,
+    ItemSummary, ListenSync, MediaFile, MediaProgress, Page, Place, PlaySession, ProgressUpdate,
+    SearchResults,
 };
+
+/// Changes asked for per `?since=` request.
+const SINCE_PAGE: usize = 500;
+/// The response header carrying the cursor for the next `?since=` request.
+const CURSOR_HEADER: &str = "EchoBook-Cursor";
+
+/// The cursor handed to the app: one for progress and one for bookmarks.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Cursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    p: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    b: Option<String>,
+}
 
 /// File formats the player handles.
 const AUDIO: &[&str] = &[
@@ -175,6 +190,50 @@ fn locator_secs(tracks: &[MediaFile], loc: &Value) -> Option<f64> {
         .and_then(|id| tracks.iter().find(|t| t.id == id))
         .map_or(0.0, |t| t.start_secs);
     Some(start + ms / 1000.0)
+}
+
+/// Where a locator points, whatever reader wrote it (ours keeps `spine`; the web's keeps
+/// `href` and `progression`; `char` is a character offset in the chapter's text).
+pub(crate) fn place_of(loc: &Value, tracks: &[MediaFile]) -> Option<Place> {
+    let num = |k: &str| loc.get(k).and_then(Value::as_f64);
+    match loc.get("type").and_then(Value::as_str)? {
+        "epub" => {
+            let href = loc
+                .get("href")
+                .and_then(Value::as_str)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string);
+            let spine = num("spine").map(|s| s.max(0.0) as usize);
+            (spine.is_some() || href.is_some()).then(|| Place::Epub {
+                spine,
+                href,
+                offset: num("char").map(|c| c.max(0.0) as usize),
+                progression: num("progression"),
+            })
+        }
+        "comic" | "pdf" => num("page").map(|p| Place::Page((p.max(1.0) as usize) - 1)),
+        "audio" => locator_secs(tracks, loc).map(Place::Audio),
+        _ => None,
+    }
+}
+
+fn annotation(b: BookmarkOut, tracks: &[MediaFile]) -> Annotation {
+    let created = parse_rfc3339_ms(&b.created_at).unwrap_or(0);
+    Annotation {
+        place: b.locator.as_ref().and_then(|l| place_of(l, tracks)),
+        highlight: b.kind == "highlight",
+        updated_ms: b
+            .updated_at
+            .as_deref()
+            .and_then(parse_rfc3339_ms)
+            .unwrap_or(created),
+        created_ms: created,
+        deleted: b.deleted,
+        text: b.text.filter(|t| !t.trim().is_empty()),
+        note: b.note.filter(|t| !t.trim().is_empty()),
+        id: b.id,
+        item_id: b.book_id,
+    }
 }
 
 /// The write for `update`, on top of what the server last had (`prev`).
@@ -607,6 +666,101 @@ impl EchoBookSource {
                 .get(&format!("api/v1/books/{id}/bookmarks"), Some(t))
         })
         .map_err(|e| missing_route(e, "bookmarks"))
+    }
+
+    pub(super) fn all_annotations(&self, id: &str) -> Result<Vec<Annotation>> {
+        let list = self.bookmark_list(id)?;
+        let tracks = self.seen().tracks.get(id).cloned().unwrap_or_default();
+        let mut out: Vec<Annotation> = list
+            .into_iter()
+            .filter(|b| !b.deleted)
+            .map(|b| annotation(b, &tracks))
+            .collect();
+        out.sort_by_key(|a| a.created_ms);
+        Ok(out)
+    }
+
+    /// One `?since=` listing, followed page after page: everything changed after `since`, and
+    /// the cursor for next time.
+    fn since<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        mut since: Option<String>,
+    ) -> Result<(Vec<T>, Option<String>)> {
+        let mut out = Vec::new();
+        // Enough pages for 50 000 changes; a bigger backlog continues next time.
+        for _ in 0..100 {
+            let mut query = vec![("limit", SINCE_PAGE.to_string())];
+            if let Some(c) = &since {
+                query.push(("since", c.clone()));
+            }
+            let (items, cursor): (Vec<T>, Option<String>) = self
+                .authed(|t| {
+                    let req = self
+                        .http
+                        .request(Method::GET, path)?
+                        .query(&query)
+                        .bearer_auth(t.expose());
+                    let resp = self.http.send(req)?;
+                    let cursor = resp
+                        .headers()
+                        .get(CURSOR_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let text = resp.text().map_err(|e| Error::Network(error_chain(&e)))?;
+                    let items =
+                        serde_json::from_str(&text).map_err(|e| Error::Decode(e.to_string()))?;
+                    Ok((items, cursor))
+                })
+                .map_err(|e| missing_route(e, "syncing changes"))?;
+            let full = items.len() >= SINCE_PAGE;
+            out.extend(items);
+            // A server without a cursor header: keep the old one rather than start over.
+            let moved = cursor.is_some() && cursor != since;
+            if cursor.is_some() {
+                since = cursor;
+            }
+            if !full || !moved {
+                break;
+            }
+        }
+        Ok((out, since))
+    }
+
+    pub(super) fn changes(&self, cursor: Option<&str>) -> Result<Changes> {
+        let cur: Cursor = cursor
+            .and_then(|c| serde_json::from_str(c).ok())
+            .unwrap_or_default();
+        let (progress, p) = self.since::<ProgressOut>("api/v1/me/progress", cur.p)?;
+        let (bookmarks, b) = self.since::<BookmarkOut>("api/v1/me/bookmarks", cur.b)?;
+        let mut seen = self.seen();
+        let progress = progress
+            .into_iter()
+            .map(|p| {
+                let out = media_progress(&p);
+                // Newer than what a write would send as its base: keep it, so writes don't 409.
+                let newer = seen.progress.get(&p.book_id).is_none_or(|old| {
+                    parse_rfc3339_ms(&old.updated_at) <= parse_rfc3339_ms(&p.updated_at)
+                });
+                if newer {
+                    seen.progress.insert(p.book_id.clone(), p);
+                }
+                out
+            })
+            .collect();
+        let annotations = bookmarks
+            .into_iter()
+            .map(|b| {
+                let tracks = seen.tracks.get(&b.book_id).cloned().unwrap_or_default();
+                annotation(b, &tracks)
+            })
+            .collect();
+        let cursor = serde_json::to_string(&Cursor { p, b }).ok();
+        Ok(Changes {
+            progress,
+            annotations,
+            cursor,
+        })
     }
 
     pub(super) fn audio_bookmarks(&self, id: &str) -> Result<Vec<Bookmark>> {

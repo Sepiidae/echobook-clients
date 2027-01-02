@@ -206,6 +206,8 @@ pub struct BookmarkOut {
     pub text: Option<String>,
     pub created_at: String,
     #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
     pub deleted: bool,
 }
 
